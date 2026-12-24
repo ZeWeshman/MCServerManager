@@ -1,9 +1,14 @@
+# Rust build artifacts
 /target/
-/server_manager_gui_config.json
-*.log
-.DS_Store
+*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
 
-# MCServerManager local configuration and logs
+# IDE files
+.idea/
+
+# Local configuration and logs
 /server_manager_gui_config.json
 *.log
 .DS_Store
