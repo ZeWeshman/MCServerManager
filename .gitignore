@@ -1,0 +1,9 @@
+/target/
+/server_manager_gui_config.json
+*.log
+.DS_Store
+
+# MCServerManager local configuration and logs
+/server_manager_gui_config.json
+*.log
+.DS_Store

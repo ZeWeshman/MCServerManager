@@ -1,0 +1,856 @@
+//! Process lifecycle: starting/stopping/killing servers.
+//!
+//! On Unix each server gets a real pty (colours, JLine terminal detection)
+//! and its own session, so the whole tree can be killed with one `killpg`.
+//! Elsewhere (Windows) it gets plain pipes - stdout and stderr merged into
+//! one stream - and `taskkill /T` takes the tree down. Output,
+//! status changes and unexpected exits are reported as [`CoreEvent`]s on an
+//! `mpsc` channel - nothing here knows a UI exists.
+
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+#[cfg(unix)]
+use nix::pty::{openpty, Winsize};
+#[cfg(unix)]
+use nix::sys::signal::{kill, killpg, Signal};
+#[cfg(unix)]
+use nix::unistd::{setsid, Pid};
+use regex::Regex;
+
+use super::events::CoreEvent;
+#[cfg(unix)]
+use super::resources::descendant_pids;
+use super::resources::{ResourceMonitor, Usage};
+use super::util::{lock, unix_now};
+
+/// Vanilla/Forge/NeoForge/Fabric (and Velocity, which mimics the same
+/// phrasing) all print this once startup actually finishes. Overridable per
+/// server via `ready_pattern` in the config.
+pub const DEFAULT_READY_PATTERN: &str = r"Done \(\d";
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+pub const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(20);
+const KILL_WAIT: Duration = Duration::from_secs(30);
+const READER_JOIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Everything the config says about one server.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerSpec {
+    pub name: String,
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub color: String,
+    pub stop_command: String,
+    pub ready_pattern: String,
+    /// Windows-only opt-in: use a ConPTY instead of plain pipes.
+    pub use_conpty: bool,
+}
+
+impl ServerSpec {
+    pub fn new(name: &str, command: &[&str], cwd: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            cwd: cwd.to_string(),
+            color: "#DDDDDD".to_string(),
+            stop_command: "stop".to_string(),
+            ready_pattern: DEFAULT_READY_PATTERN.to_string(),
+            use_conpty: false,
+        }
+    }
+
+    pub fn has_server_properties(&self) -> bool {
+        Path::new(&self.cwd).join("server.properties").is_file()
+    }
+
+    pub fn has_mods(&self) -> bool {
+        Path::new(&self.cwd).join("mods").is_dir()
+    }
+
+    pub fn has_plugins(&self) -> bool {
+        Path::new(&self.cwd).join("plugins").is_dir()
+    }
+}
+
+/// A snapshot of one server's live state, for front-ends to render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServerInfo {
+    pub running: bool,
+    pub ready: bool,
+    pub pending_exit_code: Option<i32>,
+    pub started_at: f64,
+}
+
+/// One process lifetime. A restart gets a brand-new `Run`, so a late-
+/// finishing reader thread from the previous run can never touch the new
+/// run's state.
+enum ManagedChild {
+    Std(Child),
+    #[cfg(windows)]
+    Pty(Box<dyn portable_pty::Child + Send>),
+}
+
+impl ManagedChild {
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            Self::Std(child) => child.try_wait().map(|status| status.map(exit_code_of)),
+            #[cfg(windows)]
+            Self::Pty(child) => child
+                .try_wait()
+                .map(|status| status.map(|status| status.exit_code() as i32)),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Pty(child) => portable_pty::ChildKiller::kill(child.as_mut()),
+        }
+    }
+}
+
+struct Run {
+    pid: u32,
+    child: Mutex<ManagedChild>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    expected_stop: AtomicBool,
+    killed: AtomicBool,
+    ready: AtomicBool,
+    reader_done: AtomicBool,
+}
+
+#[cfg(unix)]
+fn exit_code_of(status: ExitStatus) -> i32 {
+    // Like Python's returncode: negative means "killed by that signal".
+    status
+        .code()
+        .unwrap_or_else(|| -status.signal().unwrap_or(1))
+}
+
+#[cfg(not(unix))]
+fn exit_code_of(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(-1)
+}
+
+impl Run {
+    /// `Some(code)` once the process has exited, `None` while it runs.
+    fn poll_exit(&self) -> Option<i32> {
+        match lock(&self.child).try_wait() {
+            Ok(status) => status,
+            Err(_) => Some(-1),
+        }
+    }
+
+    fn wait_exit(&self, timeout: Option<Duration>) -> Option<i32> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            if let Some(code) = self.poll_exit() {
+                return Some(code);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    fn wait_reader_done(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.reader_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+    }
+
+    fn write_line(&self, text: &str) -> io::Result<()> {
+        let mut writer = lock(&self.writer);
+        writer.write_all(format!("{text}\n").as_bytes())?;
+        writer.flush()
+    }
+}
+
+#[derive(Default)]
+struct ServerState {
+    run: Option<Arc<Run>>,
+    pending_exit_code: Option<i32>,
+    started_at: f64,
+}
+
+pub struct Server {
+    pub spec: ServerSpec,
+    ready_re: Regex,
+    state: Mutex<ServerState>,
+}
+
+impl Server {
+    fn new(spec: ServerSpec) -> (Self, Option<String>) {
+        let (ready_re, warning) = match Regex::new(&spec.ready_pattern) {
+            Ok(re) => (re, None),
+            Err(err) => (
+                Regex::new(DEFAULT_READY_PATTERN).expect("default pattern is valid"),
+                Some(format!(
+                    "[invalid ready_pattern, using the default instead: {err}]"
+                )),
+            ),
+        };
+        (
+            Self {
+                spec,
+                ready_re,
+                state: Mutex::new(ServerState::default()),
+            },
+            warning,
+        )
+    }
+
+    fn current_run(&self) -> Option<Arc<Run>> {
+        lock(&self.state).run.clone()
+    }
+
+    fn running_run(&self) -> Option<Arc<Run>> {
+        self.current_run().filter(|r| r.poll_exit().is_none())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running_run().is_some()
+    }
+}
+
+struct Inner {
+    servers: RwLock<Vec<Arc<Server>>>,
+    /// Servers that were removed from the config while still running. They
+    /// stay supervised so quitting still shuts them down.
+    orphans: Mutex<Vec<Arc<Server>>>,
+    tx: Sender<CoreEvent>,
+    shutdown: AtomicBool,
+    poller_stop: AtomicBool,
+    resources: Mutex<ResourceMonitor>,
+}
+
+/// Owns every server's process lifecycle. Cheap to clone (it's an `Arc`).
+#[derive(Clone)]
+pub struct ServerManager {
+    inner: Arc<Inner>,
+}
+
+impl ServerManager {
+    pub fn new(tx: Sender<CoreEvent>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                servers: RwLock::new(Vec::new()),
+                orphans: Mutex::new(Vec::new()),
+                tx,
+                shutdown: AtomicBool::new(false),
+                poller_stop: AtomicBool::new(false),
+                resources: Mutex::new(ResourceMonitor::new()),
+            }),
+        }
+    }
+
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.inner.tx.send(event);
+    }
+
+    fn log(&self, name: &str, line: impl Into<String>) {
+        self.emit(CoreEvent::Log {
+            server: name.to_string(),
+            line: line.into(),
+        });
+    }
+
+    fn status(&self, name: &str) {
+        self.emit(CoreEvent::Status {
+            server: name.to_string(),
+        });
+    }
+
+    /// Replace the configured servers. A server that is currently running
+    /// and still configured under the same name is kept as-is (edits to it
+    /// apply after its next restart); one that was removed while running
+    /// stays supervised in the background.
+    pub fn load(&self, specs: Vec<ServerSpec>) {
+        let mut guard = self
+            .inner
+            .servers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *guard);
+        let mut next: Vec<Arc<Server>> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if let Some(prev) = old
+                .iter()
+                .find(|s| s.spec.name == spec.name && s.is_running())
+            {
+                next.push(prev.clone());
+                continue;
+            }
+            let (server, warning) = Server::new(spec);
+            if let Some(warning) = warning {
+                self.log(&server.spec.name, warning);
+            }
+            next.push(Arc::new(server));
+        }
+        let mut orphans = lock(&self.inner.orphans);
+        orphans.retain(|s| s.is_running());
+        for server in old {
+            if server.is_running() && !next.iter().any(|n| Arc::ptr_eq(n, &server)) {
+                orphans.push(server);
+            }
+        }
+        *guard = next;
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<Server>> {
+        let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        servers.iter().find(|s| s.spec.name == name).cloned()
+    }
+
+    fn all_servers(&self) -> Vec<Arc<Server>> {
+        let mut all: Vec<Arc<Server>> = self
+            .inner
+            .servers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        all.extend(lock(&self.inner.orphans).iter().cloned());
+        all
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let servers = self.inner.servers.read().unwrap_or_else(|e| e.into_inner());
+        servers.iter().map(|s| s.spec.name.clone()).collect()
+    }
+
+    pub fn spec(&self, name: &str) -> Option<ServerSpec> {
+        self.get(name).map(|s| s.spec.clone())
+    }
+
+    pub fn info(&self, name: &str) -> Option<ServerInfo> {
+        let server = self.get(name)?;
+        let (run, pending_exit_code, started_at) = {
+            let st = lock(&server.state);
+            (st.run.clone(), st.pending_exit_code, st.started_at)
+        };
+        Some(ServerInfo {
+            running: run.as_ref().is_some_and(|r| r.poll_exit().is_none()),
+            ready: run.as_ref().is_some_and(|r| r.ready.load(Ordering::SeqCst)),
+            pending_exit_code,
+            started_at,
+        })
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.all_servers().iter().any(|s| s.is_running())
+    }
+
+    /// CPU%/RAM for a running server's whole process tree.
+    pub fn usage(&self, name: &str) -> Option<Usage> {
+        let run = self.get(name)?.running_run()?;
+        let usage = lock(&self.inner.resources).sample(run.pid);
+        usage
+    }
+
+    /// Sample every running server on a background thread and report the
+    /// results as [`CoreEvent::Resources`], so the UI thread never waits on
+    /// a `/proc` scan.
+    pub fn start_resource_poller(&self, interval: Duration) {
+        let manager = self.clone();
+        let spawned = thread::Builder::new()
+            .name("resource-poller".into())
+            .spawn(move || {
+                while !manager.inner.poller_stop.load(Ordering::SeqCst) {
+                    for name in manager.names() {
+                        if let Some(usage) = manager.usage(&name) {
+                            manager.emit(CoreEvent::Resources {
+                                server: name,
+                                usage: Some(usage),
+                            });
+                        }
+                    }
+                    thread::sleep(interval);
+                }
+            });
+        drop(spawned);
+    }
+
+    pub fn stop_resource_poller(&self) {
+        self.inner.poller_stop.store(true, Ordering::SeqCst);
+    }
+
+    // ------------------------------------------------------------ actions
+    pub fn start(&self, name: &str) {
+        let Some(server) = self.get(name) else {
+            self.log(name, "[unknown server]");
+            return;
+        };
+        let mut state = lock(&server.state);
+        if state.run.as_ref().is_some_and(|r| r.poll_exit().is_none()) {
+            drop(state);
+            self.log(name, "[already running]");
+            return;
+        }
+        if !Path::new(&server.spec.cwd).is_dir() {
+            drop(state);
+            self.log(name, format!("[cwd not found: {}]", server.spec.cwd));
+            return;
+        }
+        let (run, reader, spawn_warning) = match spawn_server(&server.spec) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                drop(state);
+                self.log(name, format!("[failed to start: {err}]"));
+                return;
+            }
+        };
+        state.run = Some(run.clone());
+        state.pending_exit_code = None;
+        state.started_at = unix_now();
+        drop(state);
+        if let Some(warning) = spawn_warning {
+            self.log(name, warning);
+        }
+
+        let manager = self.clone();
+        let reader_server = server.clone();
+        let reader_run = run.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("reader-{name}"))
+            .spawn(move || manager.reader_loop(&reader_server, &reader_run, reader));
+        if let Err(err) = spawned {
+            self.log(name, format!("[failed to start reader thread: {err}]"));
+            run.reader_done.store(true, Ordering::SeqCst);
+        }
+        self.status(name);
+    }
+
+    fn reader_loop(&self, server: &Arc<Server>, run: &Arc<Run>, mut reader: Box<dyn Read + Send>) {
+        let name = server.spec.name.as_str();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                // EIO is how a pty master reports "the slave side is gone".
+                Err(_) => break,
+            };
+            pending.extend_from_slice(&chunk[..n]);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let text = decode_line(&line_bytes[..line_bytes.len() - 1]);
+                let is_ready_line =
+                    !run.ready.load(Ordering::SeqCst) && server.ready_re.is_match(&text);
+                self.log(name, text);
+                if is_ready_line {
+                    run.ready.store(true, Ordering::SeqCst);
+                    self.status(name);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.log(name, decode_line(&pending));
+        }
+
+        let code = run.wait_exit(None).unwrap_or(-1);
+        lock(&self.inner.resources).forget(name);
+
+        if !self.inner.shutdown.load(Ordering::SeqCst) {
+            self.report_exit(server, run, code);
+        }
+        run.reader_done.store(true, Ordering::SeqCst);
+    }
+
+    fn report_exit(&self, server: &Arc<Server>, run: &Arc<Run>, code: i32) {
+        let name = server.spec.name.as_str();
+        if run.killed.load(Ordering::SeqCst) {
+            return; // kill() prints its own "[killed]" and status
+        }
+        if run.expected_stop.load(Ordering::SeqCst) {
+            self.log(name, "[stopped cleanly]");
+            self.status(name);
+            return;
+        }
+        if code == 0 {
+            self.log(name, "[exited cleanly (code 0)]");
+            self.status(name);
+            return;
+        }
+        {
+            let mut state = lock(&server.state);
+            // A stale run (one that was already replaced by a restart)
+            // must not mark the new run as crashed.
+            if !state
+                .run
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, run))
+            {
+                return;
+            }
+            state.pending_exit_code = Some(code);
+        }
+        self.status(name);
+        self.emit(CoreEvent::Crash {
+            server: name.to_string(),
+            code,
+        });
+    }
+
+    pub fn send(&self, name: &str, text: &str) {
+        let Some(run) = self.get(name).and_then(|s| s.running_run()) else {
+            self.log(name, "[not responding]");
+            return;
+        };
+        if run.write_line(text).is_err() {
+            self.log(name, "[not responding]");
+        }
+    }
+
+    /// Graceful stop: send the stop command and wait. Blocks for up to
+    /// `timeout`, so call it from a worker thread.
+    pub fn stop(&self, name: &str, timeout: Duration) {
+        let Some(server) = self.get(name) else {
+            self.log(name, "[not running]");
+            return;
+        };
+        let Some(run) = server.running_run() else {
+            self.log(name, "[not running]");
+            return;
+        };
+        run.expected_stop.store(true, Ordering::SeqCst);
+        self.log(name, "[stopping...]");
+        if run.write_line(&server.spec.stop_command).is_err() {
+            self.log(name, "[not responding]");
+        }
+        match run.wait_exit(Some(timeout)) {
+            Some(_) => run.wait_reader_done(READER_JOIN_WAIT),
+            None => {
+                self.log(name, "[did not stop in time]");
+                // From here on an exit is no longer "expected".
+                run.expected_stop.store(false, Ordering::SeqCst);
+            }
+        }
+        self.status(name);
+        lock(&self.inner.resources).forget(name);
+    }
+
+    /// Kill the process and everything under it. A bash launch script
+    /// usually `exec`s into java (no child left behind), but a wrapper that
+    /// spawns java as a real child would otherwise leave it running orphaned.
+    #[cfg(unix)]
+    fn kill_tree(&self, run: &Run) {
+        let descendants = descendant_pids(run.pid);
+        // The server is its own session leader (setsid), so its pid is also
+        // its process group id - this takes out everything still in it.
+        let _ = killpg(Pid::from_raw(run.pid as i32), Signal::SIGKILL);
+        // ...and anything that moved itself into a different group.
+        for pid in descendants {
+            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        }
+        let _ = lock(&run.child).kill();
+    }
+
+    /// `taskkill /T` walks the process tree for us (java is usually a child
+    /// of a `.bat` wrapper there), `/F` forces it.
+    #[cfg(not(unix))]
+    fn kill_tree(&self, run: &Run) {
+        let mut command = Command::new("taskkill");
+        command
+            .args(["/PID", &run.pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        super::util::hide_window(&mut command);
+        let _ = command.status();
+        let _ = lock(&run.child).kill();
+    }
+
+    pub fn kill(&self, name: &str) {
+        let Some(run) = self.get(name).and_then(|s| s.running_run()) else {
+            self.log(name, "[not running]");
+            return;
+        };
+        run.expected_stop.store(true, Ordering::SeqCst);
+        run.killed.store(true, Ordering::SeqCst);
+        self.kill_tree(&run);
+        run.wait_exit(Some(KILL_WAIT));
+        run.wait_reader_done(READER_JOIN_WAIT);
+        self.log(name, "[killed]");
+        self.status(name);
+        lock(&self.inner.resources).forget(name);
+    }
+
+    pub fn restart(&self, name: &str) {
+        let Some(server) = self.get(name) else { return };
+        if server.is_running() {
+            self.stop(name, STOP_TIMEOUT);
+        }
+        lock(&server.state).pending_exit_code = None;
+        self.start(name);
+    }
+
+    pub fn clear_pending(&self, name: &str) {
+        if let Some(server) = self.get(name) {
+            lock(&server.state).pending_exit_code = None;
+            self.status(name);
+        }
+    }
+
+    /// Ask every running server to stop, wait (up to `timeout` each), then
+    /// force-kill whatever is left. Blocks - call from a worker thread.
+    pub fn stop_all(&self, timeout: Duration) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        let all = self.all_servers();
+        for server in &all {
+            if let Some(run) = server.running_run() {
+                run.expected_stop.store(true, Ordering::SeqCst);
+                let _ = run.write_line(&server.spec.stop_command);
+            }
+        }
+        for server in &all {
+            if let Some(run) = server.current_run() {
+                run.wait_exit(Some(timeout));
+            }
+        }
+        self.force_kill_all();
+        self.inner.shutdown.store(false, Ordering::SeqCst);
+    }
+
+    pub fn force_kill_all(&self) {
+        let all = self.all_servers();
+        for server in &all {
+            if let Some(run) = server.running_run() {
+                run.killed.store(true, Ordering::SeqCst);
+                self.kill_tree(&run);
+            }
+        }
+        for server in &all {
+            if let Some(run) = server.current_run() {
+                run.wait_exit(Some(Duration::from_secs(10)));
+            }
+        }
+    }
+}
+
+fn decode_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches('\r')
+        .to_string()
+}
+
+#[cfg(unix)]
+fn set_cloexec(fd: &impl AsRawFd) -> io::Result<()> {
+    fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+        .map(|_| ())
+        .map_err(io::Error::from)
+}
+
+/// Launch `spec.command` attached to a fresh pty in its own session.
+/// Returns the run plus a reader handle onto the pty master.
+#[cfg(unix)]
+fn spawn_server(spec: &ServerSpec) -> io::Result<(Arc<Run>, Box<dyn Read + Send>, Option<String>)> {
+    let (program, args) = spec
+        .command
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+
+    let winsize = Winsize {
+        ws_row: 24,
+        ws_col: 200,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = openpty(Some(&winsize), None).map_err(io::Error::from)?;
+    // Neither end may leak into the child (or into other servers' children).
+    set_cloexec(&pty.master)?;
+    set_cloexec(&pty.slave)?;
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&spec.cwd)
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::from(pty.slave.try_clone()?))
+        .stdout(Stdio::from(pty.slave.try_clone()?))
+        .stderr(Stdio::from(pty.slave));
+    // SAFETY: the closure only calls setsid(), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
+    }
+    let child = command.spawn()?;
+    // Drop our copies of the slave end so the master sees EOF when the
+    // server (and anything it spawned) is gone.
+    drop(command);
+
+    let master = std::fs::File::from(pty.master);
+    let reader = master.try_clone()?;
+    let run = Arc::new(Run {
+        pid: child.id(),
+        child: Mutex::new(ManagedChild::Std(child)),
+        writer: Mutex::new(Box::new(master)),
+        expected_stop: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
+        ready: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+    });
+    Ok((run, Box::new(reader), None))
+}
+
+/// Pipe-based launch for platforms without ptys (Windows). stdout and
+/// stderr share one pipe so lines arrive interleaved in the order written,
+/// like on a terminal. When explicitly requested, Windows first tries a
+/// ConPTY and falls back to these pipes on any failure.
+#[cfg(not(unix))]
+fn spawn_server(spec: &ServerSpec) -> io::Result<(Arc<Run>, Box<dyn Read + Send>, Option<String>)> {
+    let (program, args) = spec
+        .command
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+
+    #[cfg(windows)]
+    if spec.use_conpty {
+        match spawn_conpty_server(spec, program, args) {
+            Ok((run, reader)) => return Ok((run, reader, None)),
+            Err(err) => {
+                let warning = format!("[ConPTY unavailable, falling back to pipes: {err}]");
+                let (run, reader) = spawn_pipe_server(spec, program, args)?;
+                return Ok((run, reader, Some(warning)));
+            }
+        }
+    }
+
+    let (run, reader) = spawn_pipe_server(spec, program, args)?;
+    Ok((run, reader, None))
+}
+
+#[cfg(not(unix))]
+fn spawn_pipe_server(
+    spec: &ServerSpec,
+    program: &str,
+    args: &[String],
+) -> io::Result<(Arc<Run>, Box<dyn Read + Send>)> {
+    let (reader, output) = io::pipe()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&spec.cwd)
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(output.try_clone()?)
+        .stderr(output);
+    super::util::hide_window(&mut command);
+    let mut child = command.spawn()?;
+    drop(command);
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no stdin pipe"))?;
+    let run = Arc::new(Run {
+        pid: child.id(),
+        child: Mutex::new(ManagedChild::Std(child)),
+        writer: Mutex::new(Box::new(stdin)),
+        expected_stop: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
+        ready: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+    });
+    Ok((run, Box::new(reader)))
+}
+
+#[cfg(windows)]
+fn spawn_conpty_server(
+    spec: &ServerSpec,
+    program: &str,
+    args: &[String],
+) -> io::Result<(Arc<Run>, Box<dyn Read + Send>)> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(io::Error::other)?;
+
+    let mut command = CommandBuilder::new(program);
+    command.args(args);
+    command.cwd(&spec.cwd);
+    command.env("TERM", "xterm-256color");
+
+    // Acquire both I/O handles before spawning, so an I/O setup error
+    // cannot leave an already-started server orphaned.
+    let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
+    let writer = pair.master.take_writer().map_err(io::Error::other)?;
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(io::Error::other)?;
+    drop(pair.slave);
+
+    let pid = match child.process_id() {
+        Some(pid) => pid,
+        None => {
+            let _ = portable_pty::ChildKiller::kill(child.as_mut());
+            return Err(io::Error::other("ConPTY child did not expose a process ID"));
+        }
+    };
+
+    let run = Arc::new(Run {
+        pid,
+        child: Mutex::new(ManagedChild::Pty(child)),
+        writer: Mutex::new(writer),
+        expected_stop: AtomicBool::new(false),
+        killed: AtomicBool::new(false),
+        ready: AtomicBool::new(false),
+        reader_done: AtomicBool::new(false),
+    });
+    Ok((run, reader))
+}
+
+#[cfg(all(test, windows))]
+mod windows_conpty_tests {
+    use super::*;
+
+    #[test]
+    fn opt_in_conpty_launches_a_console_process_and_streams_its_output() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut spec = ServerSpec::new(
+            "ConPTY test",
+            &["cmd.exe", "/C", "echo", "MCMANAGER_CONPTY_OK"],
+            cwd.to_str().unwrap(),
+        );
+        spec.use_conpty = true;
+
+        let (run, mut reader, warning) = spawn_server(&spec).unwrap();
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+
+        assert!(
+            output.contains("MCMANAGER_CONPTY_OK"),
+            "server output was {output:?}; fallback warning: {warning:?}"
+        );
+        assert!(
+            warning.is_none(),
+            "ConPTY should be available on the Windows CI runner: {warning:?}"
+        );
+        assert_eq!(run.wait_exit(Some(Duration::from_secs(10))), Some(0));
+    }
+}

@@ -1,0 +1,587 @@
+#![cfg(unix)]
+//! The network front-end, tested through a real WebSocket client.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mcmanager::core::{servers_from_config, Config, ServerEntry};
+use mcmanager::net::NetworkFrontend;
+use serde_json::{json, Value};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+const SERVER_SCRIPT: &str = r#"#!/bin/bash
+echo "Done (1.0s)! ready"
+while read -r line; do
+  echo "ran: $line"
+  [ "$line" = "stop" ] && exit 0
+  [ "$line" = "crash" ] && exit 9
+done
+"#;
+
+type RawWs = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// A client connection. Pushed events that arrive while we're waiting for
+/// a response are kept in `backlog` instead of being thrown away.
+struct Ws {
+    ws: RawWs,
+    backlog: VecDeque<Value>,
+}
+
+impl Ws {
+    fn new(ws: RawWs) -> Self {
+        set_timeout(&ws);
+        Ws {
+            ws,
+            backlog: VecDeque::new(),
+        }
+    }
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    frontend: Arc<NetworkFrontend>,
+    port: u16,
+}
+
+impl Rig {
+    fn new(token: Option<&str>) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            base_dir: dir.path().to_string_lossy().into_owned(),
+            servers: vec![],
+            ..Config::default()
+        };
+        for name in ["ALPHA", "BETA"] {
+            let server_dir = dir.path().join(name);
+            fs::create_dir_all(&server_dir).unwrap();
+            let script = server_dir.join("run.sh");
+            fs::write(&script, SERVER_SCRIPT).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut entry = ServerEntry::new(name, &["bash", "./run.sh"], name);
+            entry.color = Some("#57C15A".into());
+            cfg.servers.push(entry);
+        }
+        fs::create_dir(dir.path().join("ALPHA/mods")).unwrap();
+        fs::write(dir.path().join("ALPHA/mods/sodium.jar"), "x").unwrap();
+        let (frontend, rx) = NetworkFrontend::new(
+            servers_from_config(&cfg),
+            "127.0.0.1",
+            token.map(String::from),
+        );
+        let port = frontend.serve(0, rx).unwrap().port();
+        Rig {
+            dir,
+            frontend,
+            port,
+        }
+    }
+
+    fn connect(&self) -> Ws {
+        let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{}", self.port)).unwrap();
+        Ws::new(ws)
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.frontend.manager.force_kill_all();
+        self.frontend.shutdown();
+    }
+}
+
+fn set_timeout(ws: &RawWs) {
+    if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+    }
+}
+
+fn send(ws: &mut Ws, value: Value) {
+    ws.ws.send(Message::text(value.to_string())).unwrap();
+}
+
+/// Next JSON frame (backlog first), or None once `within` has passed.
+fn recv(ws: &mut Ws, within: Duration) -> Option<Value> {
+    if let Some(msg) = ws.backlog.pop_front() {
+        return Some(msg);
+    }
+    recv_raw(&mut ws.ws, within)
+}
+
+fn recv_raw(ws: &mut RawWs, within: Duration) -> Option<Value> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        match ws.read() {
+            Ok(Message::Text(text)) => return Some(serde_json::from_str(text.as_str()).unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return None
+            }
+            Err(err) => panic!("websocket error while waiting for a frame: {err:?}"),
+        }
+    }
+    None
+}
+
+fn request(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
+    send(
+        ws,
+        json!({"type": "request", "id": id, "method": method, "params": params}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(msg) = recv_raw(&mut ws.ws, Duration::from_millis(500)) {
+            if msg["type"] == "response" && msg["id"] == id {
+                return msg;
+            }
+            ws.backlog.push_back(msg); // an event that beat the response: keep it
+        }
+    }
+    panic!("response never arrived");
+}
+
+/// Subscribe, then round-trip on the same connection: frames are handled in
+/// order, so once the reply is back the subscription is certainly active.
+fn subscribe(ws: &mut Ws, servers: &[&str]) {
+    send(ws, json!({"type": "subscribe", "servers": servers}));
+    assert_eq!(request(ws, "sync", "list_servers", json!({}))["ok"], true);
+}
+
+fn unsubscribe(ws: &mut Ws, servers: &[&str]) {
+    send(ws, json!({"type": "unsubscribe", "servers": servers}));
+    assert_eq!(request(ws, "sync", "list_servers", json!({}))["ok"], true);
+}
+
+fn wait_event(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen: Vec<Value> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(msg) = recv(ws, Duration::from_millis(500)) {
+            if msg["type"] == "event" && pred(&msg) {
+                return msg;
+            }
+            seen.push(msg);
+        }
+    }
+    panic!(
+        "expected event never arrived; saw {} other frames: {seen:#?}",
+        seen.len()
+    );
+}
+
+#[test]
+fn list_servers_describes_every_server() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    let resp = request(&mut ws, "1", "list_servers", json!({}));
+    assert_eq!(resp["ok"], true);
+    assert_eq!(
+        resp["result"],
+        json!([
+            {"name": "ALPHA", "status": "stopped", "color": "#57C15A", "has_mods": true, "has_plugins": false},
+            {"name": "BETA", "status": "stopped", "color": "#57C15A", "has_mods": false, "has_plugins": false},
+        ])
+    );
+}
+
+#[test]
+fn subscribed_clients_get_logs_and_status_pushes_others_do_not() {
+    let rig = Rig::new(None);
+    let mut watcher = rig.connect();
+    let mut bystander = rig.connect();
+    let mut driver = rig.connect();
+    subscribe(&mut watcher, &["ALPHA"]);
+    subscribe(&mut bystander, &["BETA"]);
+
+    assert_eq!(
+        request(&mut driver, "s", "start", json!({"server": "ALPHA"}))["ok"],
+        true
+    );
+    let log = wait_event(&mut watcher, |m| {
+        m["event"] == "log" && m["line"].as_str() == Some("Done (1.0s)! ready")
+    });
+    assert_eq!(log["server"], "ALPHA");
+    let status = wait_event(&mut watcher, |m| {
+        m["event"] == "status" && m["status"] == "running"
+    });
+    assert_eq!(status["server"], "ALPHA");
+
+    assert_eq!(
+        request(
+            &mut driver,
+            "l",
+            "send",
+            json!({"server": "ALPHA", "text": "hello"})
+        )["ok"],
+        true
+    );
+    wait_event(&mut watcher, |m| {
+        m["event"] == "log" && m["line"].as_str() == Some("ran: hello")
+    });
+    assert!(
+        recv(&mut bystander, Duration::from_millis(500)).is_none(),
+        "BETA subscriber must hear nothing about ALPHA"
+    );
+
+    // unsubscribe takes effect
+    unsubscribe(&mut watcher, &["ALPHA"]);
+    request(
+        &mut driver,
+        "m",
+        "send",
+        json!({"server": "ALPHA", "text": "after"}),
+    );
+    assert!(recv(&mut watcher, Duration::from_millis(600)).is_none());
+
+    let resources = request(
+        &mut driver,
+        "r",
+        "get_resources",
+        json!({"server": "ALPHA"}),
+    );
+    assert_eq!(resources["ok"], true);
+    let result = &resources["result"];
+    assert!(
+        result["unavailable"] == true || result["mem_mb"].as_f64().is_some_and(|m| m > 0.0),
+        "{result}"
+    );
+
+    assert_eq!(
+        request(
+            &mut driver,
+            "t",
+            "stop",
+            json!({"server": "ALPHA", "timeout": 10})
+        )["ok"],
+        true
+    );
+    assert_eq!(
+        request(&mut driver, "u", "list_servers", json!({}))["result"][0]["status"],
+        "stopped"
+    );
+}
+
+#[test]
+fn crash_events_carry_the_exit_code_and_status_says_crashed() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    subscribe(&mut ws, &["BETA"]);
+    request(&mut ws, "1", "start", json!({"server": "BETA"}));
+    wait_event(&mut ws, |m| {
+        m["event"] == "log" && m["line"].as_str() == Some("Done (1.0s)! ready")
+    });
+    request(
+        &mut ws,
+        "2",
+        "send",
+        json!({"server": "BETA", "text": "crash"}),
+    );
+    let crash = wait_event(&mut ws, |m| m["event"] == "crash");
+    assert_eq!(
+        (crash["server"].as_str(), crash["exit_code"].as_i64()),
+        (Some("BETA"), Some(9))
+    );
+    let list = request(&mut ws, "3", "list_servers", json!({}));
+    assert_eq!(list["result"][1]["status"], "CRASHED (code 9)");
+    request(&mut ws, "4", "clear_pending", json!({"server": "BETA"}));
+    assert_eq!(
+        request(&mut ws, "5", "list_servers", json!({}))["result"][1]["status"],
+        "stopped"
+    );
+}
+
+#[test]
+fn mods_listing_and_toggling_with_the_running_guard() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    let listed = request(
+        &mut ws,
+        "1",
+        "list_mods",
+        json!({"server": "ALPHA", "kind": "mods"}),
+    );
+    assert_eq!(
+        listed["result"],
+        json!([{"name": "sodium.jar", "enabled": true}])
+    );
+
+    let off = request(
+        &mut ws,
+        "2",
+        "toggle_mod",
+        json!({"server": "ALPHA", "kind": "mods", "mod": "sodium.jar", "enabled": false}),
+    );
+    assert_eq!(off["ok"], true);
+    assert!(rig
+        .dir
+        .path()
+        .join("ALPHA/mods/sodium.jar.disabled")
+        .is_file());
+
+    request(&mut ws, "3", "start", json!({"server": "ALPHA"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.frontend.manager.info("ALPHA").unwrap().running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let refused = request(
+        &mut ws,
+        "4",
+        "toggle_mod",
+        json!({"server": "ALPHA", "kind": "mods", "mod": "sodium.jar", "enabled": true}),
+    );
+    assert_eq!(refused["ok"], false);
+    assert_eq!(
+        refused["error"],
+        "ALPHA is running; stop it before toggling mods/plugins"
+    );
+}
+
+#[test]
+fn errors_come_back_as_ok_false_and_the_connection_survives() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    let unknown = request(&mut ws, "1", "teleport", json!({}));
+    assert_eq!(
+        (unknown["ok"].clone(), unknown["error"].as_str()),
+        (json!(false), Some("unknown method: 'teleport'"))
+    );
+    let missing = request(&mut ws, "2", "start", json!({}));
+    assert_eq!(
+        (missing["ok"].clone(), missing["error"].as_str()),
+        (json!(false), Some("'server'"))
+    );
+    let no_server = request(
+        &mut ws,
+        "3",
+        "list_mods",
+        json!({"server": "NOPE", "kind": "mods"}),
+    );
+    assert_eq!(no_server["ok"], false);
+    // garbage frames are ignored, and a request without an id gets a generated one
+    ws.ws.send(Message::text("this is not json")).unwrap();
+    send(
+        &mut ws,
+        json!({"type": "request", "method": "list_servers"}),
+    );
+    let reply = recv(&mut ws, Duration::from_secs(5)).unwrap();
+    assert_eq!(reply["type"], "response");
+    assert!(reply["id"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[test]
+fn token_auth_accepts_the_right_token_and_closes_wrong_ones_with_4001() {
+    let rig = Rig::new(Some("s3cret"));
+
+    let mut good = rig.connect();
+    send(&mut good, json!({"type": "auth", "token": "s3cret"}));
+    assert_eq!(
+        request(&mut good, "1", "list_servers", json!({}))["ok"],
+        true
+    );
+
+    let mut bad = rig.connect();
+    send(&mut bad, json!({"type": "auth", "token": "wrong"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut close_code = None;
+    while Instant::now() < deadline {
+        match bad.ws.read() {
+            Ok(Message::Close(frame)) => {
+                close_code = frame.map(|f| u16::from(f.code));
+                break;
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(_)) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(close_code, Some(4001));
+
+    // not authenticating at all: anything but an auth frame is refused too
+    let mut sneaky = rig.connect();
+    send(
+        &mut sneaky,
+        json!({"type": "request", "id": "x", "method": "list_servers"}),
+    );
+    assert!(
+        recv(&mut sneaky, Duration::from_secs(3)).is_none(),
+        "no data for unauthenticated clients"
+    );
+}
+
+#[test]
+fn complete_asks_the_companion_mod_and_degrades_to_empty() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    let none = request(
+        &mut ws,
+        "1",
+        "complete",
+        json!({"server": "ALPHA", "text": "/gam"}),
+    );
+    assert_eq!(
+        none["result"],
+        json!([]),
+        "no companion: empty, not an error"
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        rig.dir.path().join("ALPHA/.mcmanager-companion-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let fake_mod = std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        let mut writer = sock.try_clone().unwrap();
+        let mut reader = BufReader::new(sock);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["text"], "/gam");
+        let id = request["id"].as_str().unwrap();
+        writeln!(
+            writer,
+            r#"{{"type":"complete_response","id":"{id}","suggestions":["/gamemode","/gamerule"]}}"#
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut result = json!([]);
+    while result == json!([]) && Instant::now() < deadline {
+        result = request(
+            &mut ws,
+            "2",
+            "complete",
+            json!({"server": "ALPHA", "text": "/gam"}),
+        )["result"]
+            .clone();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(result, json!(["/gamemode", "/gamerule"]));
+    fake_mod.join().unwrap();
+}
+
+#[test]
+fn companion_stats_and_players_are_pushed_to_subscribers() {
+    let rig = Rig::new(None);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        rig.dir.path().join("BETA/.mcmanager-companion-port"),
+        listener.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let mut ws = rig.connect();
+    subscribe(&mut ws, &["BETA"]);
+    let (mut sock, _) = listener.accept().unwrap();
+    writeln!(sock, r#"{{"type":"tick","mspt":11.5,"tps":19.9}}"#).unwrap();
+    writeln!(
+        sock,
+        r#"{{"type":"players","online":["Steve","Alex"],"count":2,"max":20}}"#
+    )
+    .unwrap();
+    let stats = wait_event(&mut ws, |m| m["event"] == "stats" && m["tps"].is_number());
+    assert_eq!(
+        (stats["mspt"].as_f64(), stats["tps"].as_f64()),
+        (Some(11.5), Some(19.9))
+    );
+    let players = wait_event(&mut ws, |m| m["event"] == "players");
+    assert_eq!(
+        (
+            players["names"].clone(),
+            players["count"].clone(),
+            players["max"].clone()
+        ),
+        (json!(["Steve", "Alex"]), json!(2), json!(20))
+    );
+    drop(sock);
+    let gone = wait_event(&mut ws, |m| {
+        m["event"] == "stats" && m["connected"] == false
+    });
+    assert_eq!(gone["server"], "BETA");
+}
+
+#[test]
+fn binary_listens_serves_requests_and_stops_servers_on_sigterm() {
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    let server_dir = dir.path().join("ALPHA");
+    fs::create_dir_all(&server_dir).unwrap();
+    fs::write(server_dir.join("run.sh"), SERVER_SCRIPT).unwrap();
+    fs::set_permissions(server_dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.servers
+        .push(ServerEntry::new("ALPHA", &["bash", "./run.sh"], "ALPHA"));
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.network.host = "127.0.0.1".into();
+    cfg.network.port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let path = dir.path().join("config.json");
+    mcmanager::core::save_config(&path, &cfg).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcmanager-net"))
+        .arg("--config")
+        .arg(&path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(
+        line.trim(),
+        format!(
+            "[net] listening on 127.0.0.1:{} (no auth)",
+            cfg.network.port
+        )
+    );
+
+    let (raw, _) = tungstenite::connect(format!("ws://127.0.0.1:{}", cfg.network.port)).unwrap();
+    let mut ws = Ws::new(raw);
+    assert_eq!(
+        request(&mut ws, "1", "start", json!({"server": "ALPHA"}))["ok"],
+        true
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status =
+            request(&mut ws, "2", "list_servers", json!({}))["result"][0]["status"].clone();
+        if status == "running" || Instant::now() > deadline {
+            assert_eq!(status, "running");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    let leftovers = Command::new("pgrep")
+        .args(["-f", &format!("{}/ALPHA", dir.path().display())])
+        .output()
+        .unwrap();
+    assert!(
+        leftovers.stdout.is_empty(),
+        "the managed server must be stopped with it"
+    );
+}

@@ -1,0 +1,791 @@
+//! The application window: toolbar, tab per server, status bar, dialogs.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Context, FontId, RichText, TextEdit, TextStyle};
+
+use crate::core::{
+    find_latest_crash_report, notify, save_config, servers_from_config, Config, CoreEvent,
+    PlayitManager, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+};
+
+use super::dialogs::{self, ConfirmAction, Dialog, EditDialog, Outcome};
+use super::log::{self, LogBuffer};
+use super::panel::{PanelEvent, ServerPanel};
+use super::theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Playit,
+    Server(usize),
+}
+
+pub struct GuiApp {
+    pub cfg: Config,
+    cfg_path: PathBuf,
+    pub manager: ServerManager,
+    playit: PlayitManager,
+    tx: Sender<CoreEvent>,
+    rx: Receiver<CoreEvent>,
+    pub playit_log: LogBuffer,
+    pub panels: Vec<ServerPanel>,
+    pub active: Tab,
+    pub broadcast: String,
+    /// A transient status-bar message (crash notices) and when it expires.
+    flash: Option<(String, Instant)>,
+    pub dialogs: Vec<Dialog>,
+    /// Set once it's fine for the window to actually close.
+    allow_close: bool,
+    quit_done: Arc<AtomicBool>,
+    stopping_for_quit: bool,
+    #[cfg(unix)]
+    term_flag: Arc<AtomicBool>,
+    styled: bool,
+}
+
+impl GuiApp {
+    pub fn new(ctx: &Context, cfg_path: PathBuf, cfg: Config) -> Self {
+        // Core events arrive on a background thread; a forwarder wakes the UI
+        // so output shows up immediately instead of on the next poll.
+        let (tx, core_rx) = channel::<CoreEvent>();
+        let (forward_tx, rx) = channel::<CoreEvent>();
+        let repaint = ctx.clone();
+        thread::Builder::new()
+            .name("gui-events".into())
+            .spawn(move || {
+                for event in core_rx {
+                    if forward_tx.send(event).is_err() {
+                        break;
+                    }
+                    repaint.request_repaint();
+                }
+            })
+            .ok();
+
+        let manager = ServerManager::new(tx.clone());
+        manager.start_resource_poller(Duration::from_secs(2));
+        let playit = PlayitManager::new(tx.clone());
+
+        #[cfg(unix)]
+        let term_flag = {
+            let flag = Arc::new(AtomicBool::new(false));
+            for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                let _ = signal_hook::flag::register(signal, flag.clone());
+            }
+            flag
+        };
+
+        let mut app = Self {
+            cfg,
+            cfg_path,
+            manager,
+            playit,
+            tx,
+            rx,
+            playit_log: LogBuffer::default(),
+            panels: Vec::new(),
+            active: Tab::Playit,
+            broadcast: String::new(),
+            flash: None,
+            dialogs: Vec::new(),
+            allow_close: false,
+            quit_done: Arc::new(AtomicBool::new(false)),
+            stopping_for_quit: false,
+            #[cfg(unix)]
+            term_flag,
+            styled: false,
+        };
+        app.rebuild_panels();
+        app
+    }
+
+    /// True once a graceful/forced shutdown has begun (the window will close
+    /// by itself when it finishes).
+    pub fn is_closing(&self) -> bool {
+        self.stopping_for_quit
+    }
+
+    /// Test hooks (the real triggers are the window close button and a
+    /// terminal signal, neither of which a headless test can press).
+    #[doc(hidden)]
+    pub fn apply_outcome_for_test(&mut self, outcome: Outcome) {
+        self.dialogs.push(Dialog::CloseRunning);
+        let top = self.dialogs.len() - 1;
+        self.apply_outcome(top, outcome);
+    }
+
+    #[doc(hidden)]
+    pub fn request_close_for_test(&mut self) {
+        #[cfg(unix)]
+        self.term_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// True once the app has decided the window may really close.
+    pub fn close_allowed(&self) -> bool {
+        self.allow_close
+    }
+
+    // ----------------------------------------------------------- panels
+    /// (Re)create the server tabs from the config. Tabs whose server is
+    /// unchanged keep their log and state.
+    pub fn rebuild_panels(&mut self) {
+        let specs = servers_from_config(&self.cfg);
+        self.manager.load(specs.clone());
+        let mut old = std::mem::take(&mut self.panels);
+        let mut next = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match old
+                .iter()
+                .position(|p| p.spec.name == spec.name && p.spec.cwd == spec.cwd)
+            {
+                Some(pos) => {
+                    let mut panel = old.remove(pos);
+                    panel.spec = spec;
+                    next.push(panel);
+                }
+                None => next.push(ServerPanel::new(spec, self.tx.clone())),
+            }
+        }
+        for gone in old {
+            gone.shutdown();
+        }
+        self.panels = next;
+        for name in self.manager.names() {
+            self.refresh_status(&name);
+        }
+        if let Tab::Server(i) = self.active {
+            if i >= self.panels.len() {
+                self.active = Tab::Playit;
+            }
+        }
+    }
+
+    fn panel_index(&self, name: &str) -> Option<usize> {
+        self.panels.iter().position(|p| p.spec.name == name)
+    }
+
+    fn refresh_status(&mut self, name: &str) {
+        let Some(info) = self.manager.info(name) else {
+            return;
+        };
+        if let Some(i) = self.panel_index(name) {
+            self.panels[i].set_status(&info);
+        }
+    }
+
+    /// Status-bar text: transient notices first, then crash warnings.
+    pub fn status_line(&self) -> (String, Color32) {
+        if let Some((text, until)) = &self.flash {
+            if Instant::now() < *until {
+                return (text.clone(), theme::WARN);
+            }
+        }
+        let crashed: Vec<String> = self
+            .panels
+            .iter()
+            .filter_map(|p| {
+                p.pending_exit
+                    .map(|code| format!("{}({code})", p.spec.name))
+            })
+            .collect();
+        if crashed.is_empty() {
+            ("Ready.".to_string(), theme::MUTED)
+        } else {
+            (
+                format!("ATTENTION: {} crashed", crashed.join(", ")),
+                theme::ERROR,
+            )
+        }
+    }
+
+    // ----------------------------------------------------------- events
+    pub fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.on_core_event(event);
+        }
+    }
+
+    pub fn on_core_event(&mut self, event: CoreEvent) {
+        match event {
+            CoreEvent::Log { server, line } => {
+                if let Some(i) = self.panel_index(&server) {
+                    self.panels[i].append_log(&line);
+                }
+            }
+            CoreEvent::Status { server } => self.refresh_status(&server),
+            CoreEvent::Crash { server, code } => self.on_crash(&server, code),
+            CoreEvent::PlayitLog(line) => {
+                self.playit_log.push(&line);
+            }
+            CoreEvent::CompanionConnected { .. } => {}
+            CoreEvent::CompanionDisconnected { server } => {
+                if let Some(i) = self.panel_index(&server) {
+                    self.panels[i].companion_disconnected();
+                }
+            }
+            CoreEvent::Tick { server, mspt, tps } => {
+                if let Some(i) = self.panel_index(&server) {
+                    self.panels[i].set_tick(mspt, tps);
+                }
+            }
+            CoreEvent::Players {
+                server,
+                online,
+                count,
+                max,
+            } => {
+                if let Some(i) = self.panel_index(&server) {
+                    self.panels[i].set_players(online, count, max);
+                }
+            }
+            CoreEvent::Completions {
+                server,
+                request_id,
+                suggestions,
+            } => {
+                if let Some(i) = self.panel_index(&server) {
+                    self.panels[i].apply_completion(request_id, suggestions);
+                }
+            }
+            CoreEvent::Resources { server, usage } => {
+                if let Some(i) = self.panel_index(&server) {
+                    if self.panels[i].running {
+                        self.panels[i].usage = usage;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_crash(&mut self, server: &str, code: i32) {
+        self.refresh_status(server);
+        let started_at = self.manager.info(server).map_or(0.0, |i| i.started_at);
+        if let Some(i) = self.panel_index(server) {
+            self.panels[i].crash_report = find_latest_crash_report(
+                std::path::Path::new(&self.panels[i].spec.cwd),
+                started_at,
+            );
+        }
+        let text = format!("{server} exited with code {code} - see its tab.");
+        self.flash = Some((text.clone(), Instant::now() + Duration::from_secs(10)));
+        notify("Minecraft server crashed", &text);
+    }
+
+    fn handle_panel_events(&mut self, name: &str, events: Vec<PanelEvent>) {
+        for event in events {
+            match event {
+                PanelEvent::ConfirmKill => self.dialogs.push(Dialog::Confirm {
+                    title: "Force kill".into(),
+                    text: format!("Force-kill {name} without a graceful stop?\nUnsaved world data may be lost."),
+                    ok_label: "Force kill".into(),
+                    action: ConfirmAction::KillServer(name.to_string()),
+                }),
+                PanelEvent::ShowCrash(path) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let title = path
+                            .file_name()
+                            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                        self.dialogs.push(Dialog::Crash { title, text: String::from_utf8_lossy(&bytes).into_owned() });
+                    }
+                    Err(err) => self.dialogs.push(Dialog::Message {
+                        title: "Couldn't read crash report".into(),
+                        text: err.to_string(),
+                    }),
+                },
+                PanelEvent::Message { title, text } => self.dialogs.push(Dialog::Message { title, text }),
+            }
+        }
+    }
+
+    // ------------------------------------------------------ whole-app actions
+    fn start_all(&self) {
+        for name in self.manager.names() {
+            self.manager.start(&name);
+        }
+    }
+
+    fn stop_all_gracefully(&self) {
+        for name in self.manager.names() {
+            if self.manager.info(&name).is_some_and(|i| i.running) {
+                let manager = self.manager.clone();
+                thread::spawn(move || manager.stop(&name, STOP_TIMEOUT));
+            }
+        }
+    }
+
+    fn broadcast_submit(&mut self) {
+        let text = std::mem::take(&mut self.broadcast);
+        if text.is_empty() {
+            return;
+        }
+        for name in self.manager.names() {
+            if self.manager.info(&name).is_some_and(|i| i.running) {
+                self.manager.send(&name, &text);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ closing
+    fn handle_close_request(&mut self, ctx: &Context) {
+        #[cfg(unix)]
+        let signalled = self.term_flag.swap(false, Ordering::SeqCst);
+        #[cfg(not(unix))]
+        let signalled = false;
+        let requested = ctx.input(|i| i.viewport().close_requested());
+
+        if (requested || signalled) && !self.allow_close {
+            if requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if self.stopping_for_quit {
+                return;
+            }
+            if self.manager.any_running() {
+                if !self
+                    .dialogs
+                    .iter()
+                    .any(|d| matches!(d, Dialog::CloseRunning))
+                {
+                    self.dialogs.push(Dialog::CloseRunning);
+                }
+            } else {
+                self.finish_quit(ctx);
+            }
+        }
+        if self.stopping_for_quit && self.quit_done.load(Ordering::SeqCst) {
+            self.finish_quit(ctx);
+        }
+    }
+
+    fn finish_quit(&mut self, ctx: &Context) {
+        self.allow_close = true;
+        for panel in &self.panels {
+            panel.shutdown();
+        }
+        self.manager.stop_resource_poller();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn begin_quit(&mut self, kill: bool) {
+        self.stopping_for_quit = true;
+        let manager = self.manager.clone();
+        let done = self.quit_done.clone();
+        thread::spawn(move || {
+            if kill {
+                manager.force_kill_all();
+            } else {
+                manager.stop_all(STOP_ALL_TIMEOUT);
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+    }
+
+    // ------------------------------------------------------------ drawing
+    fn apply_style_once(&mut self, ctx: &Context) {
+        if self.styled {
+            return;
+        }
+        self.styled = true;
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.style_mut(|style| {
+            style
+                .text_styles
+                .insert(TextStyle::Monospace, FontId::monospace(13.0));
+        });
+    }
+
+    /// What a tab shows: its title, title colour, and a status dot
+    /// (colour, filled) - `None` for the playit tab, which has no status.
+    fn tab_look(&self, tab: Tab) -> (String, Color32, Option<(Color32, bool)>) {
+        match tab {
+            Tab::Playit => (
+                "playit".to_string(),
+                Color32::from_rgb(0xE8, 0xC2, 0x4A),
+                None,
+            ),
+            Tab::Server(i) => {
+                let panel = &self.panels[i];
+                let dot = if panel.pending_exit.is_some() {
+                    (theme::ERROR, true)
+                } else if panel.running && panel.ready {
+                    (theme::OK, true)
+                } else if panel.running {
+                    (theme::WARN, true)
+                } else {
+                    (theme::MUTED, false)
+                };
+                (panel.name().to_string(), panel.color(), Some(dot))
+            }
+        }
+    }
+
+    /// A tab button. Drawn by hand: the status dot is a real circle rather
+    /// than a font glyph, which egui's bundled fonts may not have.
+    fn tab_button(&self, ui: &mut egui::Ui, tab: Tab) -> bool {
+        let (title, title_color, dot) = self.tab_look(tab);
+        let selected = self.active == tab;
+        let galley =
+            ui.painter()
+                .layout_no_wrap(title.clone(), FontId::proportional(14.0), title_color);
+        let dot_space = if dot.is_some() { 16.0 } else { 0.0 };
+        let padding = egui::vec2(8.0, 4.0);
+        let size = egui::vec2(
+            galley.size().x + dot_space + padding.x * 2.0,
+            galley.size().y + padding.y * 2.0,
+        );
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                title.clone(),
+            )
+        });
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact_selectable(&response, selected);
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, visuals.bg_fill);
+            painter.rect_stroke(rect, 4.0, visuals.bg_stroke, egui::StrokeKind::Inside);
+            if let Some((color, filled)) = dot {
+                let center = egui::pos2(rect.left() + padding.x + 5.0, rect.center().y);
+                if filled {
+                    painter.circle_filled(center, 4.5, color);
+                } else {
+                    painter.circle_stroke(center, 4.0, egui::Stroke::new(1.5_f32, color));
+                }
+            }
+            let text_pos = egui::pos2(
+                rect.left() + padding.x + dot_space,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            painter.galley(text_pos, galley, title_color);
+        }
+        response.clicked()
+    }
+
+    fn toolbar_ui(&mut self, ctx: &Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Manage servers...").clicked() {
+                    self.dialogs.push(Dialog::Manage { selected: None });
+                }
+                ui.separator();
+                if ui.button("Start all").clicked() {
+                    self.start_all();
+                }
+                if ui.button("Stop all").clicked() {
+                    self.stop_all_gracefully();
+                }
+                let kill = egui::Button::new(RichText::new("Force kill all").color(Color32::WHITE)).fill(theme::ERROR);
+                if ui.add(kill).clicked() {
+                    self.dialogs.push(Dialog::Confirm {
+                        title: "Force kill all".into(),
+                        text: "Force-kill every running server without a graceful stop?\nUnsaved world data may be lost."
+                            .into(),
+                        ok_label: "Force kill all".into(),
+                        action: ConfirmAction::KillAll,
+                    });
+                }
+                ui.separator();
+                ui.label("Broadcast:");
+                let response = ui.add(
+                    TextEdit::singleline(&mut self.broadcast)
+                        .hint_text("send to every running server")
+                        .desired_width(260.0),
+                );
+                let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Send").clicked() || enter {
+                    self.broadcast_submit();
+                    if enter {
+                        response.request_focus();
+                    }
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let tabs: Vec<Tab> =
+                    std::iter::once(Tab::Playit).chain((0..self.panels.len()).map(Tab::Server)).collect();
+                for tab in tabs {
+                    if self.tab_button(ui, tab) {
+                        self.active = tab;
+                    }
+                }
+            });
+            ui.add_space(2.0);
+        });
+    }
+
+    fn playit_ui(&mut self, ui: &mut egui::Ui) {
+        egui::TopBottomPanel::top("playit-controls").show_inside(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Start").clicked() {
+                    self.playit.start();
+                }
+                if ui.button("Stop").clicked() {
+                    self.playit.stop();
+                }
+                if ui.button("Restart").clicked() {
+                    self.playit.restart();
+                }
+                if ui.button("Status").clicked() {
+                    self.playit.status();
+                }
+                if ui.button("Attach (live)").clicked() {
+                    self.playit.attach();
+                }
+                if ui.button("Detach").clicked() {
+                    self.playit.detach();
+                }
+                if ui.button("Open in terminal").clicked() {
+                    self.playit.open_terminal();
+                }
+            });
+            ui.add_space(2.0);
+        });
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            log::show(
+                ui,
+                egui::Id::new("playit-log"),
+                &self.playit_log,
+                Color32::from_rgb(0xE8, 0xC2, 0x4A),
+                None,
+                None,
+            );
+        });
+    }
+
+    fn show_dialogs(&mut self, ctx: &Context) {
+        let Some(top) = self.dialogs.len().checked_sub(1) else {
+            return;
+        };
+        let outcome = match &mut self.dialogs[top] {
+            Dialog::Manage { selected } => dialogs::show_manage(ctx, &self.cfg, selected),
+            Dialog::Edit(edit) => dialogs::show_edit(ctx, edit),
+            Dialog::Crash { title, text } => dialogs::show_crash(ctx, title, text),
+            Dialog::Confirm {
+                title,
+                text,
+                ok_label,
+                action,
+            } => dialogs::show_confirm(ctx, title, text, ok_label, action),
+            Dialog::Message { title, text } => dialogs::show_message(ctx, title, text),
+            Dialog::CloseRunning => dialogs::show_close_running(ctx),
+        };
+        self.apply_outcome(top, outcome);
+    }
+
+    pub fn apply_outcome(&mut self, top: usize, outcome: Outcome) {
+        match outcome {
+            Outcome::None => {}
+            Outcome::Close => {
+                self.dialogs.remove(top);
+            }
+            Outcome::Confirm(action) => {
+                self.dialogs.remove(top);
+                let manager = self.manager.clone();
+                match action {
+                    ConfirmAction::KillServer(name) => {
+                        thread::spawn(move || manager.kill(&name));
+                    }
+                    ConfirmAction::KillAll => {
+                        thread::spawn(move || manager.force_kill_all());
+                    }
+                }
+            }
+            Outcome::QuitStopping => {
+                self.dialogs.remove(top);
+                self.begin_quit(false);
+            }
+            Outcome::QuitKilling => {
+                self.dialogs.remove(top);
+                self.begin_quit(true);
+            }
+            Outcome::ManageAdd => self.dialogs.push(Dialog::Edit(Box::new(EditDialog::add()))),
+            Outcome::ManageEdit(index) => {
+                if let Some(entry) = self.cfg.servers.get(index) {
+                    self.dialogs
+                        .push(Dialog::Edit(Box::new(EditDialog::edit(index, entry))));
+                }
+            }
+            Outcome::ManageRemove(index) => {
+                if index < self.cfg.servers.len() {
+                    self.cfg.servers.remove(index);
+                    self.persist_and_rebuild();
+                    if let Some(Dialog::Manage { selected }) = self.dialogs.get_mut(top) {
+                        *selected = None;
+                    }
+                }
+            }
+            Outcome::SaveEdit => self.accept_edit(top),
+        }
+    }
+
+    fn persist_and_rebuild(&mut self) {
+        if let Err(err) = save_config(&self.cfg_path, &self.cfg) {
+            self.dialogs.push(Dialog::Message {
+                title: "Couldn't save config".into(),
+                text: err.to_string(),
+            });
+        }
+        self.rebuild_panels();
+    }
+
+    fn accept_edit(&mut self, top: usize) {
+        let Some(Dialog::Edit(edit)) = self.dialogs.get_mut(top) else {
+            return;
+        };
+        let name = edit.name.trim().to_uppercase();
+        let command: Vec<String> = edit
+            .command
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let cwd = edit.cwd.trim().to_string();
+        let non_empty = |text: &str, fallback: &str| {
+            let text = text.trim();
+            if text.is_empty() {
+                fallback.to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        let (stop, color) = (
+            non_empty(&edit.stop, "stop"),
+            non_empty(&edit.color, "#DDDDDD"),
+        );
+        let index = edit.index;
+
+        if name.is_empty() || command.is_empty() || cwd.is_empty() {
+            edit.error = Some("Name, command and directory are required.".into());
+            return;
+        }
+        if self
+            .cfg
+            .servers
+            .iter()
+            .enumerate()
+            .any(|(i, e)| e.name == name && Some(i) != index)
+        {
+            edit.error = Some(format!("{name} already exists."));
+            return;
+        }
+        match index {
+            Some(i) => {
+                let entry = &mut self.cfg.servers[i];
+                entry.name = name;
+                entry.command = command;
+                entry.cwd = cwd;
+                entry.stop_command = Some(stop);
+                entry.color = Some(color);
+            }
+            None => self.cfg.servers.push(ServerEntry {
+                name,
+                command,
+                cwd,
+                color: Some(color),
+                stop_command: Some(stop),
+                ready_pattern: None,
+                extra: serde_json::Map::new(),
+            }),
+        }
+        self.dialogs.remove(top);
+        self.persist_and_rebuild();
+    }
+}
+
+impl eframe::App for GuiApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.apply_style_once(ctx);
+        self.drain_events();
+        self.handle_close_request(ctx);
+
+        self.toolbar_ui(ctx);
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            let (text, color) = if self.stopping_for_quit {
+                ("Stopping servers before exit...".to_string(), theme::WARN)
+            } else {
+                self.status_line()
+            };
+            ui.add_space(2.0);
+            ui.label(RichText::new(text).color(color));
+            ui.add_space(2.0);
+        });
+
+        let modal_open = !self.dialogs.is_empty();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| match self.active {
+                Tab::Playit => self.playit_ui(ui),
+                Tab::Server(i) => {
+                    if i < self.panels.len() {
+                        let manager = self.manager.clone();
+                        let events = self.panels[i].ui(ui, &manager);
+                        let name = self.panels[i].name().to_string();
+                        self.handle_panel_events(&name, events);
+                    }
+                }
+            });
+        });
+        self.show_dialogs(ctx);
+
+        // Clock-like things (resource readouts, status expiry, signals).
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+/// Run the window until the user closes it. Blocks.
+pub fn run(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Minecraft Server Manager")
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Minecraft Server Manager",
+        options,
+        Box::new(move |cc| Ok(Box::new(GuiApp::new(&cc.egui_ctx, cfg_path, cfg)))),
+    )
+}
+
+struct ErrorApp {
+    message: String,
+}
+
+impl eframe::App for ErrorApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Minecraft Server Manager can't start");
+            ui.add_space(8.0);
+            ui.label(&self.message);
+            ui.add_space(12.0);
+            if ui.button("Quit").clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    }
+}
+
+/// A small window explaining why the app couldn't start (a bad config file,
+/// say) - double-clicked GUI apps have no terminal to print errors to.
+pub fn run_error(message: String) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Minecraft Server Manager")
+            .with_inner_size([560.0, 220.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Minecraft Server Manager",
+        options,
+        Box::new(move |_cc| Ok(Box::new(ErrorApp { message }))),
+    )
+}
