@@ -188,6 +188,25 @@ fn wait_event(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
 }
 
 #[test]
+fn frontend_shutdown_releases_the_router_and_backend() {
+    let (frontend, rx) = NetworkFrontend::new(Vec::new(), "127.0.0.1", None);
+    frontend.serve(0, rx).unwrap();
+    let weak = Arc::downgrade(&frontend);
+
+    frontend.shutdown();
+    drop(frontend);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while weak.upgrade().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        weak.upgrade().is_none(),
+        "network worker threads must not retain the frontend after shutdown"
+    );
+}
+
+#[test]
 fn list_servers_describes_every_server() {
     let rig = Rig::new(None);
     let mut ws = rig.connect();

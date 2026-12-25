@@ -22,7 +22,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -124,12 +124,32 @@ impl NetworkFrontend {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
 
-        let router = self.clone();
+        // The router must not keep the frontend/backend alive while waiting
+        // for events. A strong Arc here forms a lifetime cycle: the backend
+        // owns the event sender, while this thread owns the frontend/backend.
+        let router = Arc::downgrade(self);
         thread::Builder::new()
             .name("net-router".into())
-            .spawn(move || {
-                for event in rx {
-                    router.route(event);
+            .spawn(move || loop {
+                match rx.recv_timeout(IO_TICK) {
+                    Ok(event) => {
+                        let Some(router) = router.upgrade() else {
+                            break;
+                        };
+                        if router.stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        router.route(event);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if router
+                            .upgrade()
+                            .is_none_or(|router| router.stop.load(Ordering::SeqCst))
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             })?;
 
