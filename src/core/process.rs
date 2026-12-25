@@ -834,12 +834,15 @@ mod windows_conpty_tests {
         let cwd = std::env::current_dir().unwrap();
         let mut spec = ServerSpec::new(
             "ConPTY test",
-            &["cmd.exe", "/C", "echo", "MCMANAGER_CONPTY_OK"],
+            &["cmd.exe", "/D", "/S", "/C", "echo MCMANAGER_CONPTY_OK"],
             cwd.to_str().unwrap(),
         );
         spec.use_conpty = true;
 
         let (run, mut reader, warning) = spawn_server(&spec).unwrap();
+        let exit_code = run.wait_exit(Some(Duration::from_secs(10)));
+        assert_eq!(exit_code, Some(0), "console process did not exit cleanly");
+
         let mut output = String::new();
         reader.read_to_string(&mut output).unwrap();
 
@@ -851,6 +854,5 @@ mod windows_conpty_tests {
             warning.is_none(),
             "ConPTY should be available on the Windows CI runner: {warning:?}"
         );
-        assert_eq!(run.wait_exit(Some(Duration::from_secs(10))), Some(0));
     }
 }

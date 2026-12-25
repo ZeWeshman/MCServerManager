@@ -287,18 +287,23 @@ mod tests {
 
     #[test]
     fn relative_cwd_joins_base_dir_and_absolute_wins() {
+        let base_dir = std::env::temp_dir().join("mcmanager-base");
+        let absolute_cwd = std::env::temp_dir().join("mcmanager-absolute");
         let mut cfg = Config {
-            base_dir: "/srv/mc".into(),
+            base_dir: base_dir.to_string_lossy().into_owned(),
             servers: vec![],
             ..Config::default()
         };
         cfg.servers
             .push(ServerEntry::new("A", &["bash", "x"], "world"));
-        cfg.servers
-            .push(ServerEntry::new("B", &["bash", "x"], "/opt/other"));
+        cfg.servers.push(ServerEntry::new(
+            "B",
+            &["bash", "x"],
+            &absolute_cwd.to_string_lossy(),
+        ));
         let specs = servers_from_config(&cfg);
-        assert_eq!(specs[0].cwd, "/srv/mc/world");
-        assert_eq!(specs[1].cwd, "/opt/other");
+        assert_eq!(Path::new(&specs[0].cwd), base_dir.join("world").as_path());
+        assert_eq!(Path::new(&specs[1].cwd), absolute_cwd.as_path());
         assert_eq!(specs[0].stop_command, "stop");
         assert_eq!(specs[0].ready_pattern, DEFAULT_READY_PATTERN);
     }
