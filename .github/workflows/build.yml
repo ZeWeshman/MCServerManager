@@ -88,4 +88,5 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
+          generate_release_notes: true
           files: artifacts/*

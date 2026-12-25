@@ -33,7 +33,7 @@ Prebuilt packages are produced by GitHub Actions for tagged releases. Check the 
 - Linux x86-64: `.tar.gz`
 - Windows x86-64: `.zip` (GUI application)
 
-Extract the package and launch the frontend you want to use. The GUI package is the simplest option for desktop use. A release download may not be available until the project publishes its first tagged release.
+Extract the package and launch the frontend you want to use. The GUI package is the simplest option for desktop use. Each tagged release publishes ready-to-run packages for Linux and Windows.
 
 ### Build from source
 
