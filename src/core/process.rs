@@ -831,9 +831,32 @@ mod windows_conpty_tests {
     #[test]
     fn opt_in_conpty_launches_a_console_process_and_streams_its_output() {
         let cwd = std::env::current_dir().unwrap();
+        let system_root =
+            std::env::var_os("SystemRoot").expect("Windows test runner did not define SystemRoot");
+        let cmd_exe = std::path::PathBuf::from(&system_root)
+            .join("System32")
+            .join("cmd.exe");
+
+        // Establish that cmd.exe itself can start in this runner before
+        // attributing a child-startup failure to ConPTY.
+        let baseline = std::process::Command::new(&cmd_exe)
+            .args(["/D", "/S", "/C", "echo MCMANAGER_DIRECT_OK"])
+            .current_dir(&cwd)
+            .output()
+            .expect("could not start the direct cmd.exe baseline");
+        assert!(
+            baseline.status.success(),
+            "direct cmd.exe baseline failed: status={:?}, stdout={:?}, stderr={:?}, SystemRoot={:?}",
+            baseline.status,
+            String::from_utf8_lossy(&baseline.stdout),
+            String::from_utf8_lossy(&baseline.stderr),
+            system_root,
+        );
+
+        let cmd_exe = cmd_exe.to_str().expect("cmd.exe path was not Unicode");
         let mut spec = ServerSpec::new(
             "ConPTY test",
-            &["cmd.exe", "/D", "/S", "/C", "echo MCMANAGER_CONPTY_OK"],
+            &[cmd_exe, "/D", "/S", "/C", "echo MCMANAGER_CONPTY_OK"],
             cwd.to_str().unwrap(),
         );
         spec.use_conpty = true;
