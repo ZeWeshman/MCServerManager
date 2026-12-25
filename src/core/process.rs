@@ -783,28 +783,38 @@ fn spawn_conpty_server(
         SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
     };
 
-    // portable-pty 0.9 loads an optional `conpty.dll` by bare filename
-    // before falling back to the system implementation in kernel32.dll.
-    // Windows' default DLL search order includes PATH, so an unrelated
-    // third-party conpty.dll there can be loaded and break child startup
-    // (for example with STATUS_DLL_INIT_FAILED / 0xC0000142). Keep app-local
-    // ConPTY deployments supported, but exclude PATH from DLL lookup.
-    // ConPTY itself requires Windows 10 1809+, where this API is available.
-    let dll_search_configured =
-        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+    // portable-pty 0.9 first loads kernel32.dll, then probes for an optional
+    // `conpty.dll` by bare filename. On recent Windows versions a conpty.dll
+    // may also exist in System32; loading that one without its matching
+    // OpenConsole host can make the child fail during DLL initialization
+    // (STATUS_DLL_INIT_FAILED / 0xC0000142). Only allow an app-local copy
+    // during this probe, so portable-pty falls back to the inbox kernel32
+    // implementation unless the application deliberately ships its own pair.
+    // kernel32.dll is already loaded in every process, so its initial lookup
+    // still succeeds even with the restricted search path.
+    let dll_search_configured = unsafe {
+        SetDefaultDllDirectories(
+            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        )
+    };
     if dll_search_configured == 0 {
         return Err(io::Error::last_os_error());
     }
 
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 24,
-            cols: 200,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(io::Error::other)?;
+    let pair_result = native_pty_system().openpty(PtySize {
+        rows: 24,
+        cols: 200,
+        pixel_width: 0,
+        pixel_height: 0,
+    });
+
+    // Restore the normal safe search set immediately; the ConPTY function
+    // pointers now refer to the already-loaded implementation.
+    let restored = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+    if restored == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pair = pair_result.map_err(io::Error::other)?;
 
     let mut command = CommandBuilder::new(program);
     command.args(args);
