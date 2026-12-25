@@ -26,6 +26,7 @@ use log::LogBuffer;
 pub enum PanelEvent {
     ConfirmKill,
     ShowCrash(PathBuf),
+    OpenFolder(PathBuf),
     Message { title: String, text: String },
 }
 
@@ -646,6 +647,9 @@ impl ServerPanel {
             }
             if ui.button("Force kill").clicked() {
                 events.push(PanelEvent::ConfirmKill);
+            }
+            if ui.button("Open server folder").clicked() {
+                events.push(PanelEvent::OpenFolder(self.cwd().to_path_buf()));
             }
             ui.add_space(8.0);
             ui.label("Status:");

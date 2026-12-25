@@ -1,6 +1,7 @@
 //! The application window: toolbar, tab per server, status bar, dialogs.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -34,6 +35,7 @@ pub struct GuiApp {
     pub manager: Arc<dyn ServerControl>,
     remote_manager: Option<Arc<RemoteServerManager>>,
     remote_client: Option<Arc<NetworkClient>>,
+    server_paths_local: bool,
     playit: PlayitManager,
     tx: Sender<CoreEvent>,
     rx: Receiver<CoreEvent>,
@@ -59,7 +61,7 @@ impl GuiApp {
         let local = Arc::new(ServerManager::new(tx.clone()));
         local.start_resource_poller(Duration::from_secs(2));
         let manager: Arc<dyn ServerControl> = local;
-        Self::build(ctx, cfg_path, cfg, manager, tx, rx, None, None)
+        Self::build(ctx, cfg_path, cfg, manager, tx, rx, None, None, true)
     }
 
     /// Construct a GUI frontend connected to the shared backend daemon.
@@ -67,6 +69,7 @@ impl GuiApp {
         ctx: &Context,
         cfg_path: PathBuf,
         client: Arc<NetworkClient>,
+        server_paths_local: bool,
     ) -> Result<Self, String> {
         let value = client.request("get_config", json!({}), Duration::from_secs(5))?;
         let cfg: Config = serde_json::from_value(value).map_err(|error| error.to_string())?;
@@ -82,6 +85,7 @@ impl GuiApp {
             rx,
             Some(remote),
             Some(client),
+            server_paths_local,
         ))
     }
 
@@ -114,6 +118,7 @@ impl GuiApp {
         rx: Receiver<CoreEvent>,
         remote_manager: Option<Arc<RemoteServerManager>>,
         remote_client: Option<Arc<NetworkClient>>,
+        server_paths_local: bool,
     ) -> Self {
         let playit = PlayitManager::new(tx.clone());
         #[cfg(unix)]
@@ -130,6 +135,7 @@ impl GuiApp {
             manager,
             remote_manager,
             remote_client,
+            server_paths_local,
             playit,
             tx,
             rx,
@@ -357,6 +363,19 @@ impl GuiApp {
                     ok_label: "Force kill".into(),
                     action: ConfirmAction::KillServer(name.to_string()),
                 }),
+                PanelEvent::OpenFolder(path) => {
+                    if !self.server_paths_local {
+                        self.dialogs.push(Dialog::Message {
+                            title: "Server folder is on the remote host".into(),
+                            text: "Opening a remote server folder in this computer's file manager is not supported yet.".into(),
+                        });
+                    } else if let Err(error) = open_server_folder(&path) {
+                        self.dialogs.push(Dialog::Message {
+                            title: "Couldn't open server folder".into(),
+                            text: error,
+                        });
+                    }
+                }
                 PanelEvent::ShowCrash(path) => {
                     let content = if let Some(client) = &self.remote_client {
                         client.request("get_crash_report", json!({"server": name}), Duration::from_secs(4))
@@ -849,6 +868,35 @@ impl eframe::App for GuiApp {
     }
 }
 
+/// Open a server directory using the operating system's default file manager.
+fn open_server_folder(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!("{} is not an existing directory.", path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Run the window until the user closes it. Blocks.
 pub fn run(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
     run_with_app_creator(Box::new(move |cc| {
@@ -863,7 +911,7 @@ pub fn run_remote(cfg_path: PathBuf, url: &str, token: Option<&str>) -> eframe::
         Err(error) => return run_error(error),
     };
     run_with_app_creator(Box::new(move |cc| {
-        GuiApp::new_remote_client(&cc.egui_ctx, cfg_path, client)
+        GuiApp::new_remote_client(&cc.egui_ctx, cfg_path, client, false)
             .map(|app| Box::new(app) as Box<dyn eframe::App>)
             .map_err(|error| {
                 Box::<dyn std::error::Error + Send + Sync>::from(std::io::Error::other(error))
@@ -878,7 +926,7 @@ pub fn run_shared(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
         Err(error) => return run_error(error),
     };
     run_with_app_creator(Box::new(move |ctx| {
-        GuiApp::new_remote_client(&ctx.egui_ctx, cfg_path, client)
+        GuiApp::new_remote_client(&ctx.egui_ctx, cfg_path, client, true)
             .map(|app| Box::new(app) as Box<dyn eframe::App>)
             .map_err(|error| {
                 Box::<dyn std::error::Error + Send + Sync>::from(std::io::Error::other(error))

@@ -141,6 +141,7 @@ fn tabs_switch_and_show_the_server_controls() {
         "Restart",
         "Reload",
         "Force kill",
+        "Open server folder",
         "Prev",
         "Next",
         "stopped",

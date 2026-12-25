@@ -392,7 +392,7 @@ fn existing_gui_can_attach_to_the_shared_backend() {
     fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     let client = NetworkClient::connect_or_start(&config_path, &cfg).unwrap();
     let ctx = eframe::egui::Context::default();
-    let mut app = GuiApp::new_remote_client(&ctx, config_path, client).unwrap();
+    let mut app = GuiApp::new_remote_client(&ctx, config_path, client, true).unwrap();
     assert_eq!(app.panels.len(), 2);
     assert!(app.panels[0].props.is_some());
     assert!(app.panels[0].mods.is_some());
