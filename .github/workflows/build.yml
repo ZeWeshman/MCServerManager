@@ -1,8 +1,8 @@
 # Builds and tests on every push, and publishes ready-to-run downloads
-# (Windows .zip, macOS/Linux .tar.gz) when you push a tag like v0.1.0.
+# (Windows .zip and Linux .tar.gz) when you push a tag like v0.1.0.
 #
 # This is how friends without a Rust toolchain get the app: you tag a
-# release, GitHub builds it on real Windows/macOS/Linux machines, and the
+# release, GitHub builds it on real Windows/Linux machines, and the
 # files show up on the repository's Releases page.
 name: build
 
@@ -45,9 +45,6 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux-x86_64
-            bins: mcmanager-gui mcmanager-tui mcmanager-cli mcmanager-net
-          - os: macos-latest
-            label: macos-arm64
             bins: mcmanager-gui mcmanager-tui mcmanager-cli mcmanager-net
           - os: windows-latest
             label: windows-x86_64
