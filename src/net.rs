@@ -184,6 +184,13 @@ impl NetworkFrontend {
 
     fn route(&self, event: CoreEvent) {
         let (server, body) = match event {
+            CoreEvent::ConfigChanged => {
+                let event = json!({"type": "event", "event": "config_changed"}).to_string();
+                for client in lock(&self.clients).iter() {
+                    let _ = client.outgoing.send(event.clone());
+                }
+                return;
+            }
             CoreEvent::Log { server, line } => {
                 let body = json!({"event": "log", "server": server, "line": line});
                 (server, body)

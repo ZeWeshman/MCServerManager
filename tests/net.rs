@@ -9,9 +9,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mcmanager::core::{servers_from_config, Config, ServerEntry};
-use mcmanager::net::client::NetworkClient;
+use mcmanager::core::ServerControl;
+use mcmanager::core::{servers_from_config, Config, CoreEvent, ServerEntry};
+use mcmanager::net::client::{NetworkClient, RemoteServerManager};
 use mcmanager::net::NetworkFrontend;
+use mcmanager::tui::App;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -195,6 +197,126 @@ fn list_servers_describes_every_server() {
             {"name": "BETA", "status": "stopped", "color": "#57C15A", "has_mods": false, "has_plugins": false},
         ])
     );
+}
+
+#[test]
+fn existing_tui_can_attach_to_the_shared_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    for name in ["ALPHA", "BETA"] {
+        let server_dir = dir.path().join(name);
+        fs::create_dir_all(&server_dir).unwrap();
+        let script = server_dir.join("run.sh");
+        fs::write(&script, SERVER_SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.servers
+            .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+    }
+    fs::write(
+        dir.path().join("ALPHA/server.properties"),
+        "motd=remote test\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("ALPHA/mods")).unwrap();
+    fs::write(dir.path().join("ALPHA/mods/example.jar"), "mod").unwrap();
+    let config_path = dir.path().join("config.json");
+    let (frontend, rx) =
+        NetworkFrontend::new_with_config(&cfg, config_path.clone(), "127.0.0.1", None);
+    let port = frontend.serve(0, rx).unwrap().port();
+    cfg.network.port = port;
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let client = NetworkClient::connect_or_start(&config_path, &cfg).unwrap();
+    let mut app = App::new_remote_client(config_path, client).unwrap();
+    assert_eq!(app.panes.len(), 2);
+    assert!(app.panes[0].props.is_some());
+    assert!(app.panes[0].mods.is_some());
+
+    app.panes[0].reload_properties();
+    assert_eq!(
+        app.panes[0].props.as_ref().unwrap().rows[0],
+        ("motd".into(), "remote test".into())
+    );
+    app.panes[0].reload_mod_list(mcmanager::tui::action::Section::Mods);
+    assert_eq!(
+        app.panes[0].mods.as_ref().unwrap().entries[0].name,
+        "example.jar"
+    );
+    app.panes[0].set_props_cell(0, 1, "updated remotely".into());
+    app.panes[0].save_properties(&mut app.toasts);
+    assert!(
+        fs::read_to_string(dir.path().join("ALPHA/server.properties"))
+            .unwrap()
+            .contains("motd=updated remotely")
+    );
+    app.panes[0].toggle_mod(mcmanager::tui::action::Section::Mods, 0, &mut app.toasts);
+    assert!(dir.path().join("ALPHA/mods/example.jar.disabled").exists());
+
+    app.active = 1;
+    app.dispatch(mcmanager::tui::action::Action::Start);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_log = false;
+    while Instant::now() < deadline {
+        app.pump();
+        saw_log |= app.panes[0]
+            .log
+            .lines
+            .iter()
+            .any(|line| line.plain == "Done (1.0s)! ready");
+        if saw_log && app.manager.info("ALPHA").is_some_and(|info| info.ready) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_log, "remote TUI should receive the backend log stream");
+    assert!(app.manager.info("ALPHA").unwrap().ready);
+
+    app.manager.stop("ALPHA", Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.manager.info("ALPHA").is_some_and(|info| info.running) {
+        app.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    frontend.manager.force_kill_all();
+    frontend.shutdown();
+}
+
+#[test]
+fn remote_server_manager_implements_cached_control_and_event_updates() {
+    let rig = Rig::new(None);
+    let url = format!("ws://127.0.0.1:{}", rig.port);
+    let client = Arc::new(NetworkClient::connect(&url, None).unwrap());
+    let cfg = Config {
+        base_dir: rig.dir.path().to_string_lossy().into_owned(),
+        servers: ["ALPHA", "BETA"]
+            .into_iter()
+            .map(|name| ServerEntry::new(name, &["bash", "./run.sh"], name))
+            .collect(),
+        ..Config::default()
+    };
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let manager = RemoteServerManager::new(client, cfg, events_tx);
+    assert_eq!(manager.names(), vec!["ALPHA", "BETA"]);
+    assert_eq!(manager.info("ALPHA").unwrap().running, false);
+
+    manager.start("ALPHA");
+    let mut saw_ready_log = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(CoreEvent::Log { line, .. }) = events_rx.recv_timeout(Duration::from_millis(100))
+        {
+            if line == "Done (1.0s)! ready" {
+                saw_ready_log = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_ready_log, "remote manager should forward server logs");
+    assert!(manager.info("ALPHA").unwrap().running);
+    manager.stop("ALPHA", Duration::from_secs(2));
 }
 
 #[test]

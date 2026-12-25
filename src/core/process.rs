@@ -647,6 +647,79 @@ impl ServerManager {
     }
 }
 
+/// Common control surface used by local and network-backed frontends.
+/// Implementations must keep queries cheap and dispatch long-running actions
+/// away from the UI thread.
+pub trait ServerControl: Send + Sync {
+    fn load(&self, specs: Vec<ServerSpec>);
+    fn names(&self) -> Vec<String>;
+    fn spec(&self, name: &str) -> Option<ServerSpec>;
+    fn info(&self, name: &str) -> Option<ServerInfo>;
+    fn any_running(&self) -> bool;
+    fn usage(&self, name: &str) -> Option<Usage>;
+    fn start_resource_poller(&self, interval: Duration);
+    fn stop_resource_poller(&self);
+    fn start(&self, name: &str);
+    fn send(&self, name: &str, text: &str);
+    fn stop(&self, name: &str, timeout: Duration);
+    fn kill(&self, name: &str);
+    fn restart(&self, name: &str);
+    fn clear_pending(&self, name: &str);
+    fn stop_all(&self, timeout: Duration);
+    fn force_kill_all(&self);
+}
+
+impl ServerControl for ServerManager {
+    fn load(&self, specs: Vec<ServerSpec>) {
+        ServerManager::load(self, specs)
+    }
+    fn names(&self) -> Vec<String> {
+        ServerManager::names(self)
+    }
+    fn spec(&self, name: &str) -> Option<ServerSpec> {
+        ServerManager::spec(self, name)
+    }
+    fn info(&self, name: &str) -> Option<ServerInfo> {
+        ServerManager::info(self, name)
+    }
+    fn any_running(&self) -> bool {
+        ServerManager::any_running(self)
+    }
+    fn usage(&self, name: &str) -> Option<Usage> {
+        ServerManager::usage(self, name)
+    }
+    fn start_resource_poller(&self, interval: Duration) {
+        ServerManager::start_resource_poller(self, interval)
+    }
+    fn stop_resource_poller(&self) {
+        ServerManager::stop_resource_poller(self)
+    }
+    fn start(&self, name: &str) {
+        ServerManager::start(self, name)
+    }
+    fn send(&self, name: &str, text: &str) {
+        ServerManager::send(self, name, text)
+    }
+    fn stop(&self, name: &str, timeout: Duration) {
+        ServerManager::stop(self, name, timeout)
+    }
+    fn kill(&self, name: &str) {
+        ServerManager::kill(self, name)
+    }
+    fn restart(&self, name: &str) {
+        ServerManager::restart(self, name)
+    }
+    fn clear_pending(&self, name: &str) {
+        ServerManager::clear_pending(self, name)
+    }
+    fn stop_all(&self, timeout: Duration) {
+        ServerManager::stop_all(self, timeout)
+    }
+    fn force_kill_all(&self) {
+        ServerManager::force_kill_all(self)
+    }
+}
+
 fn decode_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .trim_end_matches('\r')

@@ -13,9 +13,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
+use crate::net::client::{NetworkClient, RemoteServerManager};
+use serde_json::json;
+
 use crate::core::{
     find_latest_crash_report, notify, save_config, servers_from_config, Config, CoreEvent,
-    PlayitManager, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    PlayitManager, ServerControl, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
 };
 
 use super::action::{contains, Action, Hit, Section, WheelTarget};
@@ -31,7 +34,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 pub struct App {
     pub cfg: Config,
     pub cfg_path: PathBuf,
-    pub manager: ServerManager,
+    pub manager: Arc<dyn ServerControl>,
+    remote_manager: Option<Arc<RemoteServerManager>>,
+    remote_client: Option<Arc<NetworkClient>>,
     pub playit: PlayitManager,
     pub tx: Sender<CoreEvent>,
     rx: Receiver<CoreEvent>,
@@ -78,8 +83,52 @@ enum ModalOutcome {
 impl App {
     pub fn new(cfg_path: PathBuf, cfg: Config) -> Self {
         let (tx, rx) = channel();
+        let local = Arc::new(ServerManager::new(tx.clone()));
+        local.load(servers_from_config(&cfg));
+        let manager: Arc<dyn ServerControl> = local;
+        Self::build(cfg_path, cfg, manager, tx, rx, None, None)
+    }
+
+    /// Connect this TUI to an already-running shared backend. Initial
+    /// connection and config fetch happen before the terminal UI starts.
+    pub fn new_remote(cfg_path: PathBuf, url: &str, token: Option<&str>) -> Result<Self, String> {
+        let client = Arc::new(NetworkClient::connect(url, token)?);
+        Self::new_remote_client(cfg_path, client)
+    }
+
+    pub fn new_remote_client(
+        cfg_path: PathBuf,
+        client: Arc<NetworkClient>,
+    ) -> Result<Self, String> {
+        let value = client.request("get_config", json!({}), Duration::from_secs(5))?;
+        let cfg: Config = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let (tx, rx) = channel();
+        let remote = RemoteServerManager::new(client.clone(), cfg.clone(), tx.clone());
+        let manager: Arc<dyn ServerControl> = remote.clone();
+        Ok(Self::build(
+            cfg_path,
+            cfg,
+            manager,
+            tx,
+            rx,
+            Some(remote),
+            Some(client),
+        ))
+    }
+
+    fn build(
+        cfg_path: PathBuf,
+        cfg: Config,
+        manager: Arc<dyn ServerControl>,
+        tx: Sender<CoreEvent>,
+        rx: Receiver<CoreEvent>,
+        remote_manager: Option<Arc<RemoteServerManager>>,
+        remote_client: Option<Arc<NetworkClient>>,
+    ) -> Self {
         let mut app = Self {
-            manager: ServerManager::new(tx.clone()),
+            manager,
+            remote_manager,
+            remote_client,
             playit: PlayitManager::new(tx.clone()),
             tx,
             rx,
@@ -127,7 +176,18 @@ impl App {
                     pane.spec = spec;
                     next.push(pane);
                 }
-                None => next.push(ServerPane::new(spec, self.tx.clone())),
+                None => next.push(if self.remote_manager.is_some() {
+                    ServerPane::new_remote(
+                        spec,
+                        self.tx.clone(),
+                        self.remote_client
+                            .as_ref()
+                            .expect("remote client exists")
+                            .clone(),
+                    )
+                } else {
+                    ServerPane::new(spec, self.tx.clone())
+                }),
             }
         }
         for gone in old {
@@ -216,7 +276,11 @@ impl App {
             CoreEvent::PlayitLog(line) => {
                 self.playit_pane.log.push(&line);
             }
-            CoreEvent::CompanionConnected { .. } => {}
+            CoreEvent::CompanionConnected { server } => {
+                if let Some(i) = self.pane_index(&server) {
+                    self.panes[i].companion_connected_event();
+                }
+            }
             CoreEvent::CompanionDisconnected { server } => {
                 if let Some(i) = self.pane_index(&server) {
                     self.panes[i].companion_disconnected();
@@ -246,6 +310,12 @@ impl App {
                     self.panes[i].apply_completion(request_id, suggestions);
                 }
             }
+            CoreEvent::ConfigChanged => {
+                if let Some(remote) = &self.remote_manager {
+                    self.cfg = remote.config();
+                    self.rebuild_panes();
+                }
+            }
             CoreEvent::Resources { server, usage } => {
                 if let Some(i) = self.pane_index(&server) {
                     if self.panes[i].running {
@@ -268,8 +338,31 @@ impl App {
             &format!("{server} exited with code {code}"),
         );
         let started_at = self.manager.info(server).map_or(0.0, |i| i.started_at);
-        if let Some(i) = self.pane_index(server) {
+        if let Some(client) = &self.remote_client {
+            let report = client
+                .request(
+                    "get_crash_report",
+                    json!({"server": server}),
+                    Duration::from_secs(4),
+                )
+                .ok();
+            if let Some(i) = self.pane_index(server) {
+                self.panes[i].crash_report = report.as_ref().and_then(|value| {
+                    value
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(PathBuf::from)
+                });
+                self.panes[i].crash_report_content = report.and_then(|value| {
+                    value
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                });
+            }
+        } else if let Some(i) = self.pane_index(server) {
             self.panes[i].crash_report = find_latest_crash_report(self.panes[i].cwd(), started_at);
+            self.panes[i].crash_report_content = None;
         }
     }
 
@@ -371,7 +464,7 @@ impl App {
         };
         let outcome = {
             let mut ctx = PaneCtx {
-                manager: &self.manager,
+                manager: self.manager.as_ref(),
                 toasts: &mut self.toasts,
             };
             match self.panes.get_mut(index) {
@@ -504,7 +597,7 @@ impl App {
     }
 
     // --------------------------------------------------------- actions
-    fn in_background(&self, job: impl FnOnce(ServerManager, String) + Send + 'static) {
+    fn in_background(&self, job: impl FnOnce(Arc<dyn ServerControl>, String) + Send + 'static) {
         if let Some(name) = self.active_name() {
             let manager = self.manager.clone();
             thread::spawn(move || job(manager, name));
@@ -615,12 +708,12 @@ impl App {
                     pane.toggle_mod(section, index, &mut self.toasts);
                 }
             }
-            Action::PlayitStart => self.playit.start(),
-            Action::PlayitStop => self.playit.stop(),
-            Action::PlayitRestart => self.playit.restart(),
-            Action::PlayitStatus => self.playit.status(),
-            Action::PlayitAttach => self.playit.attach(),
-            Action::PlayitDetach => self.playit.detach(),
+            Action::PlayitStart => self.playit_action("playit_start"),
+            Action::PlayitStop => self.playit_action("playit_stop"),
+            Action::PlayitRestart => self.playit_action("playit_restart"),
+            Action::PlayitStatus => self.playit_action("playit_status"),
+            Action::PlayitAttach => self.playit_action("playit_attach"),
+            Action::PlayitDetach => self.playit_action("playit_detach"),
             Action::FocusBroadcast => self.broadcast_focus = true,
             Action::Quit => self.quit(),
             Action::Help => self.modals.push(Modal::Help),
@@ -639,6 +732,15 @@ impl App {
         let Some(path) = pane.crash_report.clone() else {
             return;
         };
+        if let Some(content) = pane.crash_report_content.clone() {
+            let title = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            self.modals
+                .push(Modal::CrashReport(CrashModal::new(title, content)));
+            return;
+        }
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let title = path.file_name().map_or_else(
@@ -659,6 +761,11 @@ impl App {
     /// Ctrl+Q: stop every server gracefully, then exit. A second press
     /// while that is in progress force-kills whatever is left.
     fn quit(&mut self) {
+        // A remote frontend does not own the shared server processes.
+        if self.remote_client.is_some() {
+            self.should_quit = true;
+            return;
+        }
         if self.quitting {
             let manager = self.manager.clone();
             thread::spawn(move || manager.force_kill_all());
@@ -869,10 +976,35 @@ impl App {
     }
 
     fn persist_and_rebuild(&mut self) {
-        if let Err(err) = save_config(&self.cfg_path, &self.cfg) {
+        let result = if let Some(remote) = &self.remote_manager {
+            remote.save_config(&self.cfg)
+        } else {
+            save_config(&self.cfg_path, &self.cfg).map_err(|error| error.to_string())
+        };
+        if let Err(err) = result {
             self.toasts.error(format!("Couldn't save config: {err}"));
         }
         self.rebuild_panes();
+    }
+
+    fn playit_action(&self, method: &str) {
+        if let Some(client) = &self.remote_client {
+            if let Ok(response) = client.request_async(method, json!({})) {
+                thread::spawn(move || {
+                    let _ = response.recv_timeout(Duration::from_secs(10));
+                });
+            }
+        } else {
+            match method {
+                "playit_start" => self.playit.start(),
+                "playit_stop" => self.playit.stop(),
+                "playit_restart" => self.playit.restart(),
+                "playit_status" => self.playit.status(),
+                "playit_attach" => self.playit.attach(),
+                "playit_detach" => self.playit.detach(),
+                _ => {}
+            }
+        }
     }
 
     fn accept_server_edit(&mut self) {

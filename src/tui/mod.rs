@@ -35,6 +35,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 pub use app::App;
 
 use crate::core::Config;
+use crate::net::client::NetworkClient;
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
@@ -48,7 +49,24 @@ fn restore_terminal() {
 
 /// Run the TUI until the user quits. Blocks.
 pub fn run(cfg_path: PathBuf, cfg: Config) -> io::Result<()> {
-    let mut app = App::new(cfg_path, cfg);
+    run_app(App::new(cfg_path, cfg))
+}
+
+/// Start or attach to the per-user backend daemon, then run the TUI as a
+/// network client. This is the normal multi-frontend entry point.
+pub fn run_shared(cfg_path: PathBuf, cfg: Config) -> io::Result<()> {
+    let client = NetworkClient::connect_or_start(&cfg_path, &cfg).map_err(io::Error::other)?;
+    let app = App::new_remote_client(cfg_path, client).map_err(io::Error::other)?;
+    run_app(app)
+}
+
+/// Run the same TUI against an explicitly supplied backend URL.
+pub fn run_remote(cfg_path: PathBuf, url: &str, token: Option<&str>) -> io::Result<()> {
+    let app = App::new_remote(cfg_path, url, token).map_err(io::Error::other)?;
+    run_app(app)
+}
+
+fn run_app(mut app: App) -> io::Result<()> {
     app.manager.start_resource_poller(Duration::from_secs(2));
     // A `kill` (or the terminal going away) should shut servers down
     // gracefully rather than leave them orphaned.

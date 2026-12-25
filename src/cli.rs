@@ -294,7 +294,8 @@ impl CliApp {
             // The prompt reads pending exit codes live; nothing to push for these.
             CoreEvent::Status { .. }
             | CoreEvent::CompanionConnected { .. }
-            | CoreEvent::Resources { .. } => {}
+            | CoreEvent::Resources { .. }
+            | CoreEvent::ConfigChanged => {}
         }
     }
 

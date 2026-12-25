@@ -252,6 +252,7 @@ impl GuiApp {
                     self.panels[i].apply_completion(request_id, suggestions);
                 }
             }
+            CoreEvent::ConfigChanged => {}
             CoreEvent::Resources { server, usage } => {
                 if let Some(i) = self.panel_index(&server) {
                     if self.panels[i].running {

@@ -44,6 +44,8 @@ pub enum CoreEvent {
         request_id: u64,
         suggestions: Vec<String>,
     },
+    /// The persisted server configuration changed on the shared backend.
+    ConfigChanged,
     /// Periodic CPU/RAM sample for a running server.
     Resources {
         server: String,

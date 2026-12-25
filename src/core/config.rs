@@ -23,7 +23,10 @@ fn default_session_name() -> String {
     "mcmanager".to_string()
 }
 fn default_host() -> String {
-    "0.0.0.0".to_string()
+    // The backend exposes process-control operations, so local-only is the
+    // safe default. Users can opt into LAN access with an explicit host and
+    // authentication token.
+    "127.0.0.1".to_string()
 }
 fn default_port() -> u16 {
     8765
@@ -283,6 +286,11 @@ mod tests {
         let again: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(cfg, again);
         assert_eq!(again.extra["something_new"], serde_json::json!({"a": 1}));
+    }
+
+    #[test]
+    fn network_backend_defaults_to_loopback_only() {
+        assert_eq!(Config::default().network.host, "127.0.0.1");
     }
 
     #[test]

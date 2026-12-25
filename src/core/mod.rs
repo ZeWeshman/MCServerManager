@@ -34,7 +34,8 @@ pub use mods::{
 pub use notify::notify;
 pub use playit::PlayitManager;
 pub use process::{
-    ServerInfo, ServerManager, ServerSpec, DEFAULT_READY_PATTERN, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    ServerControl, ServerInfo, ServerManager, ServerSpec, DEFAULT_READY_PATTERN, STOP_ALL_TIMEOUT,
+    STOP_TIMEOUT,
 };
 pub use properties::{read_properties, write_properties};
 pub use resources::{ResourceMonitor, Usage};

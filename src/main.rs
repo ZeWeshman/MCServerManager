@@ -10,12 +10,13 @@ mod app {
     mcmanager-tui - Minecraft server manager (terminal UI)
 
     USAGE:
-        mcmanager-tui [--config <path>]
+        mcmanager-tui [--config <path>] [--connect <ws-url>]
 
     OPTIONS:
         -c, --config <path>   Config file (default: $MCMANAGER_CONFIG, then
                               ./server_manager_gui_config.json, then next to
                               the executable; created if missing)
+        --connect <ws-url>    Connect to an existing mcmanager-net backend
         -h, --help            Show this help
         -V, --version         Show the version
 
@@ -23,6 +24,7 @@ mod app {
 
     pub fn run() -> ExitCode {
         let mut explicit: Option<PathBuf> = None;
+        let mut connect: Option<String> = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -34,6 +36,13 @@ mod app {
                     println!("mcmanager-tui {}", env!("CARGO_PKG_VERSION"));
                     return ExitCode::SUCCESS;
                 }
+                "--connect" => match args.next() {
+                    Some(url) => connect = Some(url),
+                    None => {
+                        eprintln!("error: {arg} needs a WebSocket URL\n\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                },
                 "-c" | "--config" => match args.next() {
                     Some(path) => explicit = Some(PathBuf::from(path)),
                     None => {
@@ -59,7 +68,12 @@ mod app {
 
         maybe_reexec_in_tmux(&cfg);
 
-        match mcmanager::tui::run(cfg_path, cfg) {
+        let result = if let Some(url) = connect {
+            mcmanager::tui::run_remote(cfg_path, &url, cfg.network.token.as_deref())
+        } else {
+            mcmanager::tui::run_shared(cfg_path, cfg)
+        };
+        match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");

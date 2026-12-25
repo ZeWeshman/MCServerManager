@@ -18,11 +18,11 @@ A cross-platform Minecraft server manager with graphical, terminal, command-line
 | Application | Description |
 |---|---|
 | `mcmanager-gui` | Desktop application with tabs and graphical server management. |
-| `mcmanager-tui` | Full-screen terminal interface. Press `F1` in the app to see its key bindings. |
+| `mcmanager-tui` | Full-screen terminal interface. Starts or attaches to the shared backend automatically. Press `F1` in the app to see its key bindings. |
 | `mcmanager-cli` | Interactive line-based prompt with command completion. |
 | `mcmanager-net` | WebSocket server for network-connected clients. |
 
-Each frontend currently manages its own server processes; the frontends do not share one live backend instance. Do not run multiple frontends against the same server directories at the same time.
+The TUI now uses a shared `mcmanager-net` backend daemon. The first TUI instance starts it automatically; later TUI instances attach to the same server processes and receive the same live events. The daemon stays alive after a TUI window exits, so another frontend can reconnect later. The GUI and CLI are still standalone at this stage and should not yet be run against the same server directories as the shared TUI backend.
 
 ## Getting started
 
@@ -116,13 +116,19 @@ The WebSocket frontend reads its host, port, and optional authentication token f
 }
 ```
 
-Then start it with:
+The TUI starts the backend automatically using the same config file. To start it manually instead:
 
 ```sh
 mcmanager-net --config /path/to/config.json
 ```
 
-**Security:** configure a strong token and restrict network access with your firewall before exposing the WebSocket server to other machines. Do not expose an unauthenticated instance to an untrusted network.
+A second TUI can explicitly connect to a backend at another address:
+
+```sh
+mcmanager-tui --connect ws://127.0.0.1:8765
+```
+
+The default listener is loopback-only (`127.0.0.1`). To allow other machines to connect, set an appropriate LAN-facing `host`, configure a strong random `token`, and restrict access with your firewall. The backend can start, stop, and send commands to server processes, so do not expose an unauthenticated instance to an untrusted network.
 
 ## Platform notes
 

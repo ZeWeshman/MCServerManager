@@ -4,12 +4,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::net::client::NetworkClient;
+use serde_json::{json, Value};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::core::{
     list_mod_entries, read_properties, render_sparkline, toggle_mod_entry, write_properties,
-    CompanionClient, CoreEvent, ModEntry, ServerInfo, ServerManager, ServerSpec, TickHistory,
+    CompanionClient, CoreEvent, ModEntry, ServerControl, ServerInfo, ServerSpec, TickHistory,
     Usage,
 };
 
@@ -67,7 +72,7 @@ pub enum PaneOutcome {
 }
 
 pub struct PaneCtx<'a> {
-    pub manager: &'a ServerManager,
+    pub manager: &'a dyn ServerControl,
     pub toasts: &'a mut Toasts,
 }
 
@@ -90,7 +95,12 @@ pub struct ServerPane {
     pub mods: Option<ModsSection>,
     pub plugins: Option<ModsSection>,
     // companion mod
-    companion: CompanionClient,
+    companion: Option<CompanionClient>,
+    remote_client: Option<Arc<NetworkClient>>,
+    remote_features: Option<(bool, bool, bool)>,
+    remote_companion_connected: bool,
+    events_tx: Sender<CoreEvent>,
+    pub crash_report_content: Option<String>,
     pub mspt: Option<f64>,
     pub tps: Option<f64>,
     pub players: Option<(Vec<String>, i64, i64)>,
@@ -101,8 +111,28 @@ pub struct ServerPane {
 
 impl ServerPane {
     pub fn new(spec: ServerSpec, tx: Sender<CoreEvent>) -> Self {
-        let companion = CompanionClient::new(&spec.name, PathBuf::from(&spec.cwd), tx);
-        companion.start();
+        Self::build(spec, tx, true, None)
+    }
+
+    /// Construct a pane for a remote backend. Companion connections are
+    /// owned by the backend process, not duplicated in this frontend.
+    pub fn new_remote(spec: ServerSpec, tx: Sender<CoreEvent>, client: Arc<NetworkClient>) -> Self {
+        Self::build(spec, tx, false, Some(client))
+    }
+
+    fn build(
+        spec: ServerSpec,
+        tx: Sender<CoreEvent>,
+        start_companion: bool,
+        remote_client: Option<Arc<NetworkClient>>,
+    ) -> Self {
+        let companion = if start_companion {
+            let companion = CompanionClient::new(&spec.name, PathBuf::from(&spec.cwd), tx.clone());
+            companion.start();
+            Some(companion)
+        } else {
+            None
+        };
         let mut pane = Self {
             spec,
             log: LogView::default(),
@@ -118,10 +148,15 @@ impl ServerPane {
             search_status: String::new(),
             last_search_query: String::new(),
             crash_report: None,
+            crash_report_content: None,
             props: None,
             mods: None,
             plugins: None,
             companion,
+            remote_client,
+            remote_features: None,
+            remote_companion_connected: false,
+            events_tx: tx,
             mspt: None,
             tps: None,
             players: None,
@@ -131,6 +166,32 @@ impl ServerPane {
         };
         pane.refresh_sections();
         pane
+    }
+
+    fn refresh_remote_features(&mut self) {
+        let Some(client) = &self.remote_client else {
+            return;
+        };
+        if let Ok(value) = client.request(
+            "get_server",
+            json!({"server": self.spec.name}),
+            Duration::from_secs(3),
+        ) {
+            self.remote_features = Some((
+                value
+                    .get("has_properties")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                value
+                    .get("has_mods")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                value
+                    .get("has_plugins")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ));
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -143,14 +204,24 @@ impl ServerPane {
 
     /// Stop background work (the companion client) before dropping the pane.
     pub fn shutdown(&self) {
-        self.companion.stop();
+        if let Some(companion) = &self.companion {
+            companion.stop();
+        }
     }
 
     /// Show/hide the properties/mods/plugins sections to match what exists
     /// on disk right now (a fresh server only gets its `server.properties`
     /// after its first start).
     pub fn refresh_sections(&mut self) {
-        if self.spec.has_server_properties() {
+        self.refresh_remote_features();
+        let (has_properties, has_mods, has_plugins) = self.remote_features.unwrap_or_else(|| {
+            (
+                self.spec.has_server_properties(),
+                self.spec.has_mods(),
+                self.spec.has_plugins(),
+            )
+        });
+        if has_properties {
             if self.props.is_none() {
                 let mut props = PropsSection {
                     expanded: false,
@@ -167,14 +238,14 @@ impl ServerPane {
             self.props = None;
         }
         let cwd = PathBuf::from(&self.spec.cwd);
-        if self.spec.has_mods() {
+        if has_mods {
             if self.mods.is_none() {
                 self.mods = Some(ModsSection::load(&cwd, "mods"));
             }
         } else {
             self.mods = None;
         }
-        if self.spec.has_plugins() {
+        if has_plugins {
             if self.plugins.is_none() {
                 self.plugins = Some(ModsSection::load(&cwd, "plugins"));
             }
@@ -278,10 +349,13 @@ impl ServerPane {
         };
         if info.running {
             self.crash_report = None;
+            self.crash_report_content = None;
         } else {
             self.usage = None;
         }
-        self.refresh_sections();
+        if info.ready || self.remote_client.is_none() {
+            self.refresh_sections();
+        }
     }
 
     /// "CRASHED (code N)" / "running" / "starting..." / "stopped".
@@ -310,7 +384,11 @@ impl ServerPane {
 
     // ------------------------------------------------------ companion
     pub fn companion_connected(&self) -> bool {
-        self.companion.connected()
+        self.remote_companion_connected
+            || self
+                .companion
+                .as_ref()
+                .is_some_and(CompanionClient::connected)
     }
 
     pub fn set_tick(&mut self, mspt: f64, tps: f64) {
@@ -323,7 +401,12 @@ impl ServerPane {
         self.players = Some((online, count, max));
     }
 
+    pub fn companion_connected_event(&mut self) {
+        self.remote_companion_connected = true;
+    }
+
     pub fn companion_disconnected(&mut self) {
+        self.remote_companion_connected = false;
         self.mspt = None;
         self.tps = None;
         self.players = None;
@@ -367,8 +450,36 @@ impl ServerPane {
             return;
         }
         self.completion_request += 1;
-        self.companion
-            .request_completions(&text, self.completion_request);
+        if let Some(companion) = &self.companion {
+            companion.request_completions(&text, self.completion_request);
+        } else if let Some(client) = &self.remote_client {
+            let request_id = self.completion_request;
+            let server = self.spec.name.clone();
+            let events = self.events_tx.clone();
+            if let Ok(response) =
+                client.request_async("complete", json!({"server": server, "text": text}))
+            {
+                std::thread::spawn(move || {
+                    let suggestions = response
+                        .recv_timeout(Duration::from_secs(6))
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|value| value.as_array().cloned())
+                        .map(|items| {
+                            items
+                                .into_iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = events.send(CoreEvent::Completions {
+                        server,
+                        request_id,
+                        suggestions,
+                    });
+                });
+            }
+        }
     }
 
     pub fn apply_completion(&mut self, request_id: u64, suggestions: Vec<String>) {
@@ -438,7 +549,31 @@ impl ServerPane {
 
     // ------------------------------------------------------ properties
     pub fn reload_properties(&mut self) {
-        let rows = read_properties(&self.cwd().join("server.properties"));
+        let rows = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "get_properties",
+                    json!({"server": self.spec.name}),
+                    Duration::from_secs(4),
+                )
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            Some((
+                                pair.first()?.as_str()?.to_string(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            read_properties(&self.cwd().join("server.properties"))
+        };
         if let Some(props) = &mut self.props {
             props.row = props.row.min(rows.len().saturating_sub(1));
             props.rows = rows;
@@ -455,7 +590,19 @@ impl ServerPane {
             return;
         }
         let Some(props) = &self.props else { return };
-        match write_properties(&self.cwd().join("server.properties"), &props.rows) {
+        let result = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "save_properties",
+                    json!({"server": self.spec.name, "properties": props.rows}),
+                    Duration::from_secs(5),
+                )
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            write_properties(&self.cwd().join("server.properties"), &props.rows)
+        };
+        match result {
             Ok(()) => toasts.info(format!("{} server.properties saved.", self.spec.name)),
             Err(err) => toasts.error(format!("Couldn't save server.properties: {err}")),
         }
@@ -545,8 +692,32 @@ impl ServerPane {
 
     pub fn reload_mod_list(&mut self, section: Section) {
         let cwd = PathBuf::from(&self.spec.cwd);
+        let entries = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "list_mods",
+                    json!({"server": self.spec.name, "kind": section.kind()}),
+                    Duration::from_secs(4),
+                )
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter_map(|item| {
+                            Some(ModEntry {
+                                name: item.get("name")?.as_str()?.to_string(),
+                                enabled: item.get("enabled")?.as_bool()?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            list_mod_entries(&cwd, section.kind())
+        };
         if let Some(list) = self.mods_section(section) {
-            list.entries = list_mod_entries(&cwd, section.kind());
+            list.entries = entries;
             list.cursor = list.cursor.min(list.entries.len().saturating_sub(1));
         }
     }
@@ -555,10 +726,11 @@ impl ServerPane {
         let running = self.running;
         let server = self.spec.name.clone();
         let cwd = PathBuf::from(&self.spec.cwd);
-        let Some(list) = self.mods_section(section) else {
-            return;
-        };
-        let Some(entry) = list.entries.get(index) else {
+        let Some((name, enable)) = self.mods_section(section).and_then(|list| {
+            list.entries
+                .get(index)
+                .map(|entry| (entry.name.clone(), !entry.enabled))
+        }) else {
             return;
         };
         if running {
@@ -568,10 +740,27 @@ impl ServerPane {
             ));
             return;
         }
-        let (name, enable) = (entry.name.clone(), !entry.enabled);
-        match toggle_mod_entry(&cwd, section.kind(), &name, enable) {
+        let result = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "toggle_mod",
+                    json!({
+                        "server": server, "kind": section.kind(), "mod": name, "enabled": enable
+                    }),
+                    Duration::from_secs(5),
+                )
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            toggle_mod_entry(&cwd, section.kind(), &name, enable)
+        };
+        match result {
             Ok(()) => {
-                list.entries[index].enabled = enable;
+                if let Some(list) = self.mods_section(section) {
+                    if let Some(entry) = list.entries.get_mut(index) {
+                        entry.enabled = enable;
+                    }
+                }
                 toasts.info(format!(
                     "{name} {}.",
                     if enable { "enabled" } else { "disabled" }
@@ -582,7 +771,7 @@ impl ServerPane {
     }
 
     // ------------------------------------------------------------- keys
-    pub fn submit_console(&mut self, manager: &ServerManager) {
+    pub fn submit_console(&mut self, manager: &dyn ServerControl) {
         let text = self.cmd.value();
         if text.is_empty() {
             return;

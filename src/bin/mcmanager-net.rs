@@ -81,6 +81,12 @@ mod app {
             eprintln!("warning: couldn't install Ctrl+C handler: {err}");
         }
 
+        if cfg.network.token.is_none()
+            && !matches!(cfg.network.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+        {
+            eprintln!("warning: the backend is listening on a non-loopback address without an authentication token");
+        }
+
         let (frontend, rx) = NetworkFrontend::new_with_config(
             &cfg,
             config_path,
