@@ -177,6 +177,16 @@ impl Worker {
         let Ok(write_half) = reader.try_clone() else {
             return;
         };
+        // A shutdown on a cloned socket does not reliably interrupt a
+        // blocking read on every platform (notably Windows). A short read
+        // timeout lets the worker observe `stop` without sacrificing the
+        // persistent connection or adding a separate polling thread.
+        if reader
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .is_err()
+        {
+            return;
+        }
         *lock(&self.shared.socket) = Some(write_half);
         self.emit(CoreEvent::CompanionConnected {
             server: self.server.clone(),
@@ -186,8 +196,17 @@ impl Worker {
         let mut chunk = [0u8; 4096];
         while !self.stop.load(Ordering::SeqCst) {
             let n = match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
             };
             buf.extend_from_slice(&chunk[..n]);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {

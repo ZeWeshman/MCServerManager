@@ -1,115 +1,168 @@
-# mcmanager (Rust port)
+# MCServerManager
 
-Native Rust port of MCServerManager: a UI-agnostic **core** plus four
-front-ends that mirror the Python ones:
+A cross-platform Minecraft server manager with graphical, terminal, command-line, and WebSocket frontends. Manage multiple server processes from one place, monitor their output and resource usage, and work with common server files without constantly switching terminals.
 
-| Binary | Python original | What it is |
-|---|---|---|
-| `mcmanager-tui` | `tui.py` | full-screen terminal UI (ratatui), styled after the Textual one |
-| `mcmanager-cli` | `cli.py` | line prompt with Tab completion; server output scrolls above it |
-| `mcmanager-net` | `net.py` | WebSocket server (same protocol, works with `net-client.html`) |
-| `mcmanager-gui` | `gui.py` | graphical window (egui) - the one to hand to friends; Windows/macOS/Linux |
+## Features
 
-It reads and writes the **same `server_manager_gui_config.json`** as the Python
-version (unknown keys are preserved), so both can be used side by side.
+- **Multiple server profiles** — configure each server's launch command, working directory, display colour, stop command, and readiness pattern.
+- **Live console** — view server output and send commands.
+- **Process control** — start, stop, restart, and force-stop servers, with graceful shutdown handling.
+- **Server tools** — browse and edit `server.properties`, manage mods and plugins, and inspect crash reports.
+- **Companion integration** — optional in-game companion support for command completion, player lists, and server statistics.
+- **Resource monitoring** — view CPU and memory usage while servers are running.
+- **Several interfaces** — choose a desktop GUI, full-screen TUI, interactive CLI, or WebSocket frontend.
+- **Portable configuration** — JSON configuration with unknown fields preserved when the file is edited.
 
-## Build & run
+## Frontends
+
+| Application | Description |
+|---|---|
+| `mcmanager-gui` | Desktop application with tabs and graphical server management. |
+| `mcmanager-tui` | Full-screen terminal interface. Press `F1` in the app to see its key bindings. |
+| `mcmanager-cli` | Interactive line-based prompt with command completion. |
+| `mcmanager-net` | WebSocket server for network-connected clients. |
+
+Each frontend currently manages its own server processes; the frontends do not share one live backend instance. Do not run multiple frontends against the same server directories at the same time.
+
+## Getting started
+
+### Downloads
+
+Prebuilt packages are produced by GitHub Actions for tagged releases. Check the [Releases page](https://github.com/ZeWeshman/MCServerManager/releases) for available downloads:
+
+- Linux x86-64: `.tar.gz`
+- macOS Apple Silicon: `.tar.gz`
+- Windows x86-64: `.zip` (GUI application)
+
+Extract the package and launch the frontend you want to use. The GUI package is the simplest option for desktop use. A release download may not be available until the project publishes its first tagged release.
+
+### Build from source
+
+Requirements:
+
+- Rust 1.91 or newer, with Cargo
+- A working C/C++ build environment supported by Rust
+- On Linux, the system libraries required by the desktop windowing backend when building the GUI
+
+Clone the repository and build the terminal applications:
 
 ```sh
-cargo build --release          # Termux: pkg install rust
-./target/release/mcmanager-tui                 # picks up ./server_manager_gui_config.json
-./target/release/mcmanager-cli --config PATH   # or $MCMANAGER_CONFIG
-./target/release/mcmanager-net                 # host/port/token from the config's "network" section
+git clone https://github.com/ZeWeshman/MCServerManager.git
+cd MCServerManager
+cargo build --release
 ```
 
-Config lookup: `--config`, `$MCMANAGER_CONFIG`, `./server_manager_gui_config.json`,
-next to the executable, else a default file is created in the current directory.
-`tmux.auto_wrap` is honoured (re-execs inside tmux, like the Python version).
-
-`mcmanager-tui`, `mcmanager-cli`, `mcmanager-net` and `mcmanager-gui` all compile
-for Windows as well as Unix. The TUI and CLI use Crossterm/Rustyline; they do not
-require Windows Terminal specifically and are intended to work in both Windows
-Terminal and the traditional Windows Console Host (ConHost). Windows console
-runtime behavior still needs native testing. Needs Rust 1.91+.
-
-### The graphical version
-
-It's behind a cargo feature so phone/headless builds don't pull in the windowing stack:
+Build all applications, including the GUI:
 
 ```sh
-cargo build --release --features gui      # -> target/release/mcmanager-gui
+cargo build --release --features gui
 ```
 
-On Linux it needs the usual desktop libraries at run time (OpenGL and xkbcommon -
-already there on any desktop distro).
+The executables are placed in `target/release/`:
 
-On Windows, servers use plain pipes by default. This is the reliable fallback and
-works with ordinary Java server launchers, although some launchers may disable
-ANSI colours when they detect that they are not attached to a terminal. To opt in
-to a Windows ConPTY, set windows.use_conpty to true in
-server_manager_gui_config.json. ConPTY is attempted at startup and automatically
-falls back to pipes if it cannot be created or the process cannot be launched.
-The ConPTY implementation uses portable-pty; the actual Windows runtime path
-still needs testing on a Windows machine. The TUI/CLI use the Windows console
-through Crossterm and Rustyline; Windows Terminal is not a hard requirement.
-
-To give it to friends: push a tag (`git tag v0.1.0 && git push --tags`) and the
-included GitHub Actions workflow builds and attaches a Windows `.zip` and
-macOS/Linux `.tar.gz` to the release page. Friends unzip, run `mcmanager-gui`,
-and use *Manage servers...* to add theirs - no Rust or Python needed.
-
-## Keys (F1 shows these in-app; the mouse works for everything too)
-
-| Where | Key | Does |
-|---|---|---|
-| anywhere | `F1` help, `F2` manage servers, `Ctrl+N/P` (or Alt+←/→) next/prev tab, `Ctrl+T` broadcast, `Ctrl+Q` quit | |
-| server tab | `F5` start, `F6` stop, `F7` restart, `F8` `/reload`, `F9` force-kill (asks first) | |
-| | `Enter` send, `Tab` complete (companion mod), `↑/↓` history | |
-| | `Ctrl+F`/`F3` search (`Enter` next, `↑/↓` prev/next, `Esc` back) | |
-| | `F4` cycle server.properties / mods / plugins, `Ctrl+E` crash report | |
-| | `PgUp/PgDn` scroll, `Ctrl+End` follow, `Ctrl+Home` top, `Shift+←/→` sideways | |
-| properties | arrows move, `Enter` edit/toggle (numbers: `↑/↓` then `Enter`), `r` reload, `s` save | |
-| mods/plugins | `↑/↓`, `Space` toggle, `r` reload | |
-| playit tab | `F5` start, `F6` stop, `F7` restart, `F8` status, `F9` attach, `F10` detach | |
-
-`Ctrl+Q` stops every server gracefully first; press it again to force-kill.
-SIGTERM/SIGINT/SIGHUP (including a vanished terminal) do the same on Unix;
-Windows uses its Ctrl+C console handler.
-
-## Layout
-
-```
-src/core/   process (pty, sessions, killpg), config, properties, mods, crash,
-            playit, companion client, resources, tmux, notify  -- no UI code
-src/tui/    app (state/events), ui (drawing), pane, modal, input, log, ansi
-src/gui/    app (window/tabs/dialogs), panel (one server's tab), dialogs, log view
-src/ansi.rs toolkit-neutral ANSI parser shared by the TUI and the GUI
-src/cli.rs  REPL: parsing, handlers, completion (rustyline)
-src/net.rs  WebSocket server (tungstenite), one thread per connection
-tests/      real-subprocess tests: process manager, companion socket, TUI, CLI, net
+```sh
+./target/release/mcmanager-tui
+./target/release/mcmanager-cli
+./target/release/mcmanager-net
+./target/release/mcmanager-gui  # built with --features gui
 ```
 
-## Differences from the Python version (deliberate)
+On Windows, use the corresponding `.exe` files. The GUI feature is optional so terminal-only or headless builds do not need to compile the desktop windowing stack.
 
-- A config file that exists but doesn't parse is an **error**, never overwritten with defaults.
-- Terminal vanishing (SSH drop, closed window) shuts servers down gracefully; input is read on its own thread so a hung-up terminal can't wedge the app.
-- Force-kill confirmation defaults to **Cancel**.
-- Editing a server in *Manage servers* keeps `ready_pattern` and unknown keys, and rejects renaming onto an existing name.
-- Resource sampling (CPU/RAM) runs on a worker thread. Kill takes out the whole session via `killpg` plus any descendants that left it.
-- A server removed from the config while running stays supervised (so quit still stops it); a running server kept under the same name isn't orphaned by editing the list.
-- Tab labels show a status dot and use the server's configured colour.
-- `ready_pattern` uses Rust `regex` syntax (no look-around).
+## Configuration
 
-CLI specifics: a bare `kill`/`start`/empty line prints the help (as the original does);
-EOF on a non-terminal stdin stops the servers and exits; Unix SIGTERM/SIGHUP and
-Ctrl+C stop gracefully, while a second Ctrl+C while stopping force-kills. Windows
-uses Ctrl+C for the same graceful/force-kill sequence.
+MCServerManager uses a JSON configuration file named `server_manager_gui_config.json` by default. It looks for the file in this order:
 
-Net specifics: closing it stops every managed server gracefully (like Ctrl+Q in the TUI);
-wrong token closes with code 4001; requests run on their own threads so a slow `stop`
-doesn't stall other clients.
+1. A path passed with `--config` / `-c`
+2. The path in the `MCMANAGER_CONFIG` environment variable
+3. `server_manager_gui_config.json` in the current working directory
+4. `server_manager_gui_config.json` next to the executable
 
-## Not done yet
+If no file exists, a default configuration is created. You can also pass a custom path:
 
-Native Windows runtime testing of all frontends (including ConHost vs Windows Terminal)
-and the optional ConPTY path; log soft-wrap in the terminal UI.
+```sh
+mcmanager-tui --config /path/to/config.json
+```
+
+A minimal server entry looks like this:
+
+```json
+{
+  "base_dir": "/path/to/servers",
+  "servers": [
+    {
+      "name": "Survival",
+      "command": ["java", "-Xms2G", "-Xmx4G", "-jar", "server.jar", "nogui"],
+      "cwd": "/path/to/servers/survival",
+      "stop_command": "stop"
+    }
+  ]
+}
+```
+
+`command` is an argument array, not a shell command string. `cwd` is the working directory used to launch that server. Additional optional settings include `color` and `ready_pattern`. The application can create and edit server entries through its management interface as well.
+
+### Network frontend
+
+The WebSocket frontend reads its host, port, and optional authentication token from the `network` section:
+
+```json
+{
+  "network": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "token": "replace-this-with-a-long-random-secret"
+  }
+}
+```
+
+Then start it with:
+
+```sh
+mcmanager-net --config /path/to/config.json
+```
+
+**Security:** configure a strong token and restrict network access with your firewall before exposing the WebSocket server to other machines. Do not expose an unauthenticated instance to an untrusted network.
+
+## Platform notes
+
+- **Linux and macOS:** terminal and GUI frontends are supported by the build configuration. The GUI uses the system's desktop/windowing libraries.
+- **Windows:** the GUI is included in the automated Windows package. Terminal frontends are also built and tested by CI, but their runtime behaviour should be verified in the target console environment.
+- **Windows process consoles:** servers use pipes by default. ConPTY is an optional setting (`windows.use_conpty: true`) and is disabled by default; its runtime behaviour is still experimental and may fall back to pipes if startup fails.
+
+## TUI key bindings
+
+Press `F1` inside the TUI for the in-app help. Common controls include:
+
+| Key | Action |
+|---|---|
+| `F2` | Manage servers |
+| `Ctrl+N` / `Ctrl+P` | Next / previous tab |
+| `Ctrl+T` | Broadcast a command |
+| `F5` / `F6` / `F7` | Start / stop / restart the selected server |
+| `F8` | Send `/reload` |
+| `F9` | Force-stop (asks for confirmation) |
+| `Enter` | Send a console command |
+| `Tab` | Complete a command (when companion support is available) |
+| `Ctrl+Q` | Quit and gracefully stop managed servers |
+
+## Development
+
+Run the test suite with:
+
+```sh
+cargo test --all-targets
+```
+
+To include the GUI feature in tests and builds:
+
+```sh
+cargo test --features gui
+cargo build --release --features gui
+```
+
+Contributions, bug reports, and feature requests are welcome. Please include your operating system, the frontend you are using, and relevant logs when reporting a problem.
+
+## License
+
+Distributed under the [MIT License](LICENSE).
