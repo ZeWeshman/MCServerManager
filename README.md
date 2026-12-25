@@ -22,7 +22,7 @@ A cross-platform Minecraft server manager with graphical, terminal, command-line
 | `mcmanager-cli` | Interactive line-based prompt with command completion. |
 | `mcmanager-net` | WebSocket server for network-connected clients. |
 
-The TUI now uses a shared `mcmanager-net` backend daemon. The first TUI instance starts it automatically; later TUI instances attach to the same server processes and receive the same live events. The daemon stays alive after a TUI window exits, so another frontend can reconnect later. The GUI and CLI are still standalone at this stage and should not yet be run against the same server directories as the shared TUI backend.
+The GUI and TUI use a shared `mcmanager-net` backend daemon. The first instance starts it automatically; later GUI/TUI instances attach to the same server processes and receive the same live events. The daemon stays alive after a window exits, so another frontend can reconnect later. The CLI is still standalone at this stage and should not yet be run against the same server directories as the shared GUI/TUI backend.
 
 ## Getting started
 
@@ -122,10 +122,11 @@ The TUI starts the backend automatically using the same config file. To start it
 mcmanager-net --config /path/to/config.json
 ```
 
-A second TUI can explicitly connect to a backend at another address:
+A GUI or TUI can explicitly connect to a backend at another address:
 
 ```sh
 mcmanager-tui --connect ws://127.0.0.1:8765
+mcmanager-gui --connect ws://127.0.0.1:8765
 ```
 
 The default listener is loopback-only (`127.0.0.1`). To allow other machines to connect, set an appropriate LAN-facing `host`, configure a strong random `token`, and restrict access with your firewall. The backend can start, stop, and send commands to server processes, so do not expose an unauthenticated instance to an untrusted network.

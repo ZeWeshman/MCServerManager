@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use mcmanager::core::ServerControl;
 use mcmanager::core::{servers_from_config, Config, CoreEvent, ServerEntry};
+#[cfg(feature = "gui")]
+use mcmanager::gui::{panel::PanelEvent, GuiApp};
 use mcmanager::net::client::{NetworkClient, RemoteServerManager};
 use mcmanager::net::NetworkFrontend;
 use mcmanager::tui::App;
@@ -234,6 +236,10 @@ fn existing_tui_can_attach_to_the_shared_backend() {
     assert_eq!(app.panes.len(), 2);
     assert!(app.panes[0].props.is_some());
     assert!(app.panes[0].mods.is_some());
+    assert_eq!(
+        app.panes[0].mods.as_ref().unwrap().entries[0].name,
+        "example.jar"
+    );
 
     app.panes[0].reload_properties();
     assert_eq!(
@@ -278,6 +284,87 @@ fn existing_tui_can_attach_to_the_shared_backend() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && app.manager.info("ALPHA").is_some_and(|info| info.running) {
         app.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    frontend.manager.force_kill_all();
+    frontend.shutdown();
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn existing_gui_can_attach_to_the_shared_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    for name in ["ALPHA", "BETA"] {
+        let server_dir = dir.path().join(name);
+        fs::create_dir_all(&server_dir).unwrap();
+        let script = server_dir.join("run.sh");
+        fs::write(&script, SERVER_SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.servers
+            .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+    }
+    fs::write(
+        dir.path().join("ALPHA/server.properties"),
+        "motd=gui remote\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("ALPHA/mods")).unwrap();
+    fs::write(dir.path().join("ALPHA/mods/example.jar"), "mod").unwrap();
+    let config_path = dir.path().join("config.json");
+    let (frontend, rx) =
+        NetworkFrontend::new_with_config(&cfg, config_path.clone(), "127.0.0.1", None);
+    let port = frontend.serve(0, rx).unwrap().port();
+    cfg.network.port = port;
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let client = NetworkClient::connect_or_start(&config_path, &cfg).unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut app = GuiApp::new_remote_client(&ctx, config_path, client).unwrap();
+    assert_eq!(app.panels.len(), 2);
+    assert!(app.panels[0].props.is_some());
+    assert!(app.panels[0].mods.is_some());
+    assert_eq!(app.panels[0].mods.as_ref().unwrap()[0].name, "example.jar");
+
+    app.panels[0].reload_properties();
+    assert_eq!(
+        app.panels[0].props.as_ref().unwrap()[0],
+        ("motd".into(), "gui remote".into())
+    );
+    app.panels[0].props.as_mut().unwrap()[0].1 = "saved remotely".into();
+    assert!(
+        matches!(app.panels[0].save_properties(), PanelEvent::Message { title, .. } if title == "Saved")
+    );
+    assert!(
+        fs::read_to_string(dir.path().join("ALPHA/server.properties"))
+            .unwrap()
+            .contains("motd=saved remotely")
+    );
+    assert!(app.panels[0]
+        .toggle_mod("mods", "example.jar", false)
+        .is_none());
+    assert!(dir.path().join("ALPHA/mods/example.jar.disabled").exists());
+
+    app.manager.start("ALPHA");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.panels[0].ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.panels[0].ready,
+        "GUI should receive backend status updates"
+    );
+    app.manager.stop("ALPHA", Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.panels[0].running {
+        app.drain_events();
         std::thread::sleep(Duration::from_millis(20));
     }
     frontend.manager.force_kill_all();

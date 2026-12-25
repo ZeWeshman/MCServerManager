@@ -11,8 +11,11 @@ use eframe::egui::{self, Color32, Context, FontId, RichText, TextEdit, TextStyle
 
 use crate::core::{
     find_latest_crash_report, notify, save_config, servers_from_config, Config, CoreEvent,
-    PlayitManager, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    PlayitManager, ServerControl, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
 };
+
+use crate::net::client::{NetworkClient, RemoteServerManager};
+use serde_json::json;
 
 use super::dialogs::{self, ConfirmAction, Dialog, EditDialog, Outcome};
 use super::log::{self, LogBuffer};
@@ -28,7 +31,9 @@ pub enum Tab {
 pub struct GuiApp {
     pub cfg: Config,
     cfg_path: PathBuf,
-    pub manager: ServerManager,
+    pub manager: Arc<dyn ServerControl>,
+    remote_manager: Option<Arc<RemoteServerManager>>,
+    remote_client: Option<Arc<NetworkClient>>,
     playit: PlayitManager,
     tx: Sender<CoreEvent>,
     rx: Receiver<CoreEvent>,
@@ -50,6 +55,37 @@ pub struct GuiApp {
 
 impl GuiApp {
     pub fn new(ctx: &Context, cfg_path: PathBuf, cfg: Config) -> Self {
+        let (tx, rx) = Self::event_channels(ctx);
+        let local = Arc::new(ServerManager::new(tx.clone()));
+        local.start_resource_poller(Duration::from_secs(2));
+        let manager: Arc<dyn ServerControl> = local;
+        Self::build(ctx, cfg_path, cfg, manager, tx, rx, None, None)
+    }
+
+    /// Construct a GUI frontend connected to the shared backend daemon.
+    pub fn new_remote_client(
+        ctx: &Context,
+        cfg_path: PathBuf,
+        client: Arc<NetworkClient>,
+    ) -> Result<Self, String> {
+        let value = client.request("get_config", json!({}), Duration::from_secs(5))?;
+        let cfg: Config = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let (tx, rx) = Self::event_channels(ctx);
+        let remote = RemoteServerManager::new(client.clone(), cfg.clone(), tx.clone());
+        let manager: Arc<dyn ServerControl> = remote.clone();
+        Ok(Self::build(
+            ctx,
+            cfg_path,
+            cfg,
+            manager,
+            tx,
+            rx,
+            Some(remote),
+            Some(client),
+        ))
+    }
+
+    fn event_channels(ctx: &Context) -> (Sender<CoreEvent>, Receiver<CoreEvent>) {
         // Core events arrive on a background thread; a forwarder wakes the UI
         // so output shows up immediately instead of on the next poll.
         let (tx, core_rx) = channel::<CoreEvent>();
@@ -66,11 +102,20 @@ impl GuiApp {
                 }
             })
             .ok();
+        (tx, rx)
+    }
 
-        let manager = ServerManager::new(tx.clone());
-        manager.start_resource_poller(Duration::from_secs(2));
+    fn build(
+        _ctx: &Context,
+        cfg_path: PathBuf,
+        cfg: Config,
+        manager: Arc<dyn ServerControl>,
+        tx: Sender<CoreEvent>,
+        rx: Receiver<CoreEvent>,
+        remote_manager: Option<Arc<RemoteServerManager>>,
+        remote_client: Option<Arc<NetworkClient>>,
+    ) -> Self {
         let playit = PlayitManager::new(tx.clone());
-
         #[cfg(unix)]
         let term_flag = {
             let flag = Arc::new(AtomicBool::new(false));
@@ -79,11 +124,12 @@ impl GuiApp {
             }
             flag
         };
-
         let mut app = Self {
             cfg,
             cfg_path,
             manager,
+            remote_manager,
+            remote_client,
             playit,
             tx,
             rx,
@@ -148,7 +194,11 @@ impl GuiApp {
                     panel.spec = spec;
                     next.push(panel);
                 }
-                None => next.push(ServerPanel::new(spec, self.tx.clone())),
+                None => next.push(if let Some(client) = &self.remote_client {
+                    ServerPanel::new_remote(spec, self.tx.clone(), client.clone())
+                } else {
+                    ServerPanel::new(spec, self.tx.clone())
+                }),
             }
         }
         for gone in old {
@@ -252,7 +302,12 @@ impl GuiApp {
                     self.panels[i].apply_completion(request_id, suggestions);
                 }
             }
-            CoreEvent::ConfigChanged => {}
+            CoreEvent::ConfigChanged => {
+                if let Some(remote) = &self.remote_manager {
+                    self.cfg = remote.config();
+                    self.rebuild_panels();
+                }
+            }
             CoreEvent::Resources { server, usage } => {
                 if let Some(i) = self.panel_index(&server) {
                     if self.panels[i].running {
@@ -266,7 +321,23 @@ impl GuiApp {
     fn on_crash(&mut self, server: &str, code: i32) {
         self.refresh_status(server);
         let started_at = self.manager.info(server).map_or(0.0, |i| i.started_at);
-        if let Some(i) = self.panel_index(server) {
+        if let Some(client) = &self.remote_client {
+            let report = client
+                .request(
+                    "get_crash_report",
+                    json!({"server": server}),
+                    Duration::from_secs(4),
+                )
+                .ok();
+            if let Some(i) = self.panel_index(server) {
+                self.panels[i].crash_report = report.as_ref().and_then(|value| {
+                    value
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(PathBuf::from)
+                });
+            }
+        } else if let Some(i) = self.panel_index(server) {
             self.panels[i].crash_report = find_latest_crash_report(
                 std::path::Path::new(&self.panels[i].spec.cwd),
                 started_at,
@@ -286,18 +357,25 @@ impl GuiApp {
                     ok_label: "Force kill".into(),
                     action: ConfirmAction::KillServer(name.to_string()),
                 }),
-                PanelEvent::ShowCrash(path) => match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let title = path
-                            .file_name()
-                            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                        self.dialogs.push(Dialog::Crash { title, text: String::from_utf8_lossy(&bytes).into_owned() });
+                PanelEvent::ShowCrash(path) => {
+                    let content = if let Some(client) = &self.remote_client {
+                        client.request("get_crash_report", json!({"server": name}), Duration::from_secs(4))
+                            .ok().and_then(|value| value.get("content").and_then(serde_json::Value::as_str).map(str::to_string))
+                            .ok_or_else(|| "couldn't retrieve the remote crash report".to_string())
+                    } else {
+                        std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).map_err(|error| error.to_string())
+                    };
+                    match content {
+                        Ok(text) => {
+                            let title = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            self.dialogs.push(Dialog::Crash { title, text });
+                        }
+                        Err(err) => self.dialogs.push(Dialog::Message {
+                            title: "Couldn't read crash report".into(),
+                            text: err,
+                        }),
                     }
-                    Err(err) => self.dialogs.push(Dialog::Message {
-                        title: "Couldn't read crash report".into(),
-                        text: err.to_string(),
-                    }),
-                },
+                }
                 PanelEvent::Message { title, text } => self.dialogs.push(Dialog::Message { title, text }),
             }
         }
@@ -344,6 +422,10 @@ impl GuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
             if self.stopping_for_quit {
+                return;
+            }
+            if self.remote_client.is_some() {
+                self.finish_quit(ctx);
                 return;
             }
             if self.manager.any_running() {
@@ -528,25 +610,25 @@ impl GuiApp {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Start").clicked() {
-                    self.playit.start();
+                    self.playit_action("playit_start");
                 }
                 if ui.button("Stop").clicked() {
-                    self.playit.stop();
+                    self.playit_action("playit_stop");
                 }
                 if ui.button("Restart").clicked() {
-                    self.playit.restart();
+                    self.playit_action("playit_restart");
                 }
                 if ui.button("Status").clicked() {
-                    self.playit.status();
+                    self.playit_action("playit_status");
                 }
                 if ui.button("Attach (live)").clicked() {
-                    self.playit.attach();
+                    self.playit_action("playit_attach");
                 }
                 if ui.button("Detach").clicked() {
-                    self.playit.detach();
+                    self.playit_action("playit_detach");
                 }
                 if ui.button("Open in terminal").clicked() {
-                    self.playit.open_terminal();
+                    self.playit_action("playit_open");
                 }
             });
             ui.add_space(2.0);
@@ -630,13 +712,39 @@ impl GuiApp {
     }
 
     fn persist_and_rebuild(&mut self) {
-        if let Err(err) = save_config(&self.cfg_path, &self.cfg) {
+        let result = if let Some(remote) = &self.remote_manager {
+            remote.save_config(&self.cfg)
+        } else {
+            save_config(&self.cfg_path, &self.cfg).map_err(|error| error.to_string())
+        };
+        if let Err(err) = result {
             self.dialogs.push(Dialog::Message {
                 title: "Couldn't save config".into(),
-                text: err.to_string(),
+                text: err,
             });
         }
         self.rebuild_panels();
+    }
+
+    fn playit_action(&self, method: &str) {
+        if let Some(client) = &self.remote_client {
+            if let Ok(response) = client.request_async(method, json!({})) {
+                thread::spawn(move || {
+                    let _ = response.recv_timeout(Duration::from_secs(10));
+                });
+            }
+        } else {
+            match method {
+                "playit_start" => self.playit.start(),
+                "playit_stop" => self.playit.stop(),
+                "playit_restart" => self.playit.restart(),
+                "playit_status" => self.playit.status(),
+                "playit_attach" => self.playit.attach(),
+                "playit_detach" => self.playit.detach(),
+                "playit_open" => self.playit.open_terminal(),
+                _ => {}
+            }
+        }
     }
 
     fn accept_edit(&mut self, top: usize) {
@@ -726,8 +834,8 @@ impl eframe::App for GuiApp {
                 Tab::Playit => self.playit_ui(ui),
                 Tab::Server(i) => {
                     if i < self.panels.len() {
-                        let manager = self.manager.clone();
-                        let events = self.panels[i].ui(ui, &manager);
+                        let manager = self.manager.as_ref();
+                        let events = self.panels[i].ui(ui, manager);
                         let name = self.panels[i].name().to_string();
                         self.handle_panel_events(&name, events);
                     }
@@ -743,6 +851,49 @@ impl eframe::App for GuiApp {
 
 /// Run the window until the user closes it. Blocks.
 pub fn run(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
+    run_with_app_creator(Box::new(move |cc| {
+        Ok(Box::new(GuiApp::new(&cc.egui_ctx, cfg_path, cfg)))
+    }))
+}
+
+/// Connect the GUI to an explicitly supplied backend URL.
+pub fn run_remote(cfg_path: PathBuf, url: &str, token: Option<&str>) -> eframe::Result<()> {
+    let client = match NetworkClient::connect(url, token) {
+        Ok(client) => Arc::new(client),
+        Err(error) => return run_error(error),
+    };
+    run_with_app_creator(Box::new(move |cc| {
+        GuiApp::new_remote_client(&cc.egui_ctx, cfg_path, client)
+            .map(|app| Box::new(app) as Box<dyn eframe::App>)
+            .map_err(|error| {
+                Box::<dyn std::error::Error + Send + Sync>::from(std::io::Error::other(error))
+            })
+    }))
+}
+
+/// Start or attach to the shared backend before opening the GUI window.
+pub fn run_shared(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
+    let client = match NetworkClient::connect_or_start(&cfg_path, &cfg) {
+        Ok(client) => client,
+        Err(error) => return run_error(error),
+    };
+    run_with_app_creator(Box::new(move |ctx| {
+        GuiApp::new_remote_client(&ctx.egui_ctx, cfg_path, client)
+            .map(|app| Box::new(app) as Box<dyn eframe::App>)
+            .map_err(|error| {
+                Box::<dyn std::error::Error + Send + Sync>::from(std::io::Error::other(error))
+            })
+    }))
+}
+
+fn run_with_app_creator(
+    creator: Box<
+        dyn FnOnce(
+            &eframe::CreationContext<'_>,
+        )
+            -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>,
+    >,
+) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Minecraft Server Manager")
@@ -750,11 +901,7 @@ pub fn run(cfg_path: PathBuf, cfg: Config) -> eframe::Result<()> {
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "Minecraft Server Manager",
-        options,
-        Box::new(move |cc| Ok(Box::new(GuiApp::new(&cc.egui_ctx, cfg_path, cfg)))),
-    )
+    eframe::run_native("Minecraft Server Manager", options, creator)
 }
 
 struct ErrorApp {

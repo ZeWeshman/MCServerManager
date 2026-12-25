@@ -662,8 +662,13 @@ pub trait ServerControl: Send + Sync {
     fn start(&self, name: &str);
     fn send(&self, name: &str, text: &str);
     fn stop(&self, name: &str, timeout: Duration);
+    fn stop_background(&self, name: &str, timeout: Duration);
     fn kill(&self, name: &str);
     fn restart(&self, name: &str);
+    fn restart_background(&self, name: &str);
+    fn send_background(&self, name: &str, text: &str) {
+        self.send(name, text);
+    }
     fn clear_pending(&self, name: &str);
     fn stop_all(&self, timeout: Duration);
     fn force_kill_all(&self);
@@ -703,11 +708,21 @@ impl ServerControl for ServerManager {
     fn stop(&self, name: &str, timeout: Duration) {
         ServerManager::stop(self, name, timeout)
     }
+    fn stop_background(&self, name: &str, timeout: Duration) {
+        let manager = self.clone();
+        let name = name.to_string();
+        thread::spawn(move || manager.stop(&name, timeout));
+    }
     fn kill(&self, name: &str) {
         ServerManager::kill(self, name)
     }
     fn restart(&self, name: &str) {
         ServerManager::restart(self, name)
+    }
+    fn restart_background(&self, name: &str) {
+        let manager = self.clone();
+        let name = name.to_string();
+        thread::spawn(move || manager.restart(&name));
     }
     fn clear_pending(&self, name: &str) {
         ServerManager::clear_pending(self, name)

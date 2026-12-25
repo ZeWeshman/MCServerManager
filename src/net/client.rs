@@ -597,11 +597,17 @@ impl ServerControl for RemoteServerManager {
             json!({"server": name, "timeout": timeout.as_secs_f64()}),
         );
     }
+    fn stop_background(&self, name: &str, timeout: Duration) {
+        self.stop(name, timeout);
+    }
     fn kill(&self, name: &str) {
         self.queue("kill", json!({"server": name}));
     }
     fn restart(&self, name: &str) {
         self.queue("restart", json!({"server": name}));
+    }
+    fn restart_background(&self, name: &str) {
+        self.restart(name);
     }
     fn clear_pending(&self, name: &str) {
         self.queue("clear_pending", json!({"server": name}));

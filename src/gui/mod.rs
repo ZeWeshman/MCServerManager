@@ -9,4 +9,4 @@ pub mod panel;
 pub mod theme;
 pub mod widgets;
 
-pub use app::{run, run_error, GuiApp};
+pub use app::{run, run_error, run_remote, run_shared, GuiApp};

@@ -223,7 +223,7 @@ impl ServerPane {
         });
         if has_properties {
             if self.props.is_none() {
-                let mut props = PropsSection {
+                let props = PropsSection {
                     expanded: false,
                     rows: Vec::new(),
                     row: 0,
@@ -231,8 +231,8 @@ impl ServerPane {
                     scroll: 0,
                     numeric: None,
                 };
-                props.rows = read_properties(&self.cwd().join("server.properties"));
                 self.props = Some(props);
+                self.reload_properties();
             }
         } else {
             self.props = None;
@@ -241,6 +241,7 @@ impl ServerPane {
         if has_mods {
             if self.mods.is_none() {
                 self.mods = Some(ModsSection::load(&cwd, "mods"));
+                self.reload_mod_list(Section::Mods);
             }
         } else {
             self.mods = None;
@@ -248,6 +249,7 @@ impl ServerPane {
         if has_plugins {
             if self.plugins.is_none() {
                 self.plugins = Some(ModsSection::load(&cwd, "plugins"));
+                self.reload_mod_list(Section::Plugins);
             }
         } else {
             self.plugins = None;
