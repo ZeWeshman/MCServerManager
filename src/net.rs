@@ -15,6 +15,8 @@
 //! * pushed `{"type":"event","event":"log"|"status"|"crash"|"stats"|"players",...}`
 //!   for subscribed servers
 
+pub mod client;
+
 use std::collections::HashSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -547,6 +549,10 @@ impl NetworkFrontend {
                 m.stop_all(seconds(STOP_ALL_TIMEOUT.as_secs_f64()));
                 Ok(Value::Null)
             }
+            "kill_all" => {
+                m.force_kill_all();
+                Ok(Value::Null)
+            }
             "playit_start" => {
                 self.backend.playit.start();
                 Ok(Value::Null)
@@ -567,6 +573,15 @@ impl NetworkFrontend {
                 self.backend.playit.attach();
                 Ok(Value::Null)
             }
+            "playit_detach" => {
+                self.backend.playit.detach();
+                Ok(Value::Null)
+            }
+            "playit_open" => {
+                self.backend.playit.open_terminal();
+                Ok(Value::Null)
+            }
+            "playit_is_attached" => Ok(json!(self.backend.playit.is_attached())),
             "list_mods" => {
                 let name = text("server")?;
                 let spec = m.spec(&name).ok_or_else(|| format!("'{name}'"))?;

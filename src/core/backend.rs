@@ -54,6 +54,7 @@ impl Backend {
     ) -> Self {
         let manager = ServerManager::new(tx.clone());
         manager.load(specs.clone());
+        manager.start_resource_poller(std::time::Duration::from_secs(2));
 
         let mut companions = HashMap::new();
         for spec in &specs {
@@ -123,6 +124,7 @@ impl Backend {
     /// Stop companion workers. Server process shutdown remains an explicit
     /// decision for the application host.
     pub fn shutdown(&self) {
+        self.manager.stop_resource_poller();
         for client in lock(&self.companions).values() {
             client.stop();
         }
@@ -147,5 +149,13 @@ mod tests {
                 Ok(CoreEvent::Log { server, .. }) if server == "missing-server"
             ));
         }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        // The resource poller owns a ServerManager clone, so explicitly
+        // signal it to exit when the last backend owner disappears.
+        self.shutdown();
     }
 }

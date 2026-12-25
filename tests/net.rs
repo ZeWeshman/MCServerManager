@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mcmanager::core::{servers_from_config, Config, ServerEntry};
+use mcmanager::net::client::NetworkClient;
 use mcmanager::net::NetworkFrontend;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
@@ -194,6 +195,51 @@ fn list_servers_describes_every_server() {
             {"name": "BETA", "status": "stopped", "color": "#57C15A", "has_mods": false, "has_plugins": false},
         ])
     );
+}
+
+#[test]
+fn network_client_multiplexes_requests_and_receives_pushed_events() {
+    let rig = Rig::new(None);
+    let url = format!("ws://127.0.0.1:{}", rig.port);
+    let client = NetworkClient::connect(&url, None).unwrap();
+
+    let pending = client.request_async("list_servers", json!({})).unwrap();
+    let listed = pending
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    client.subscribe(["ALPHA".to_string()]).unwrap();
+    // This request is ordered after the subscription on the same connection.
+    client
+        .request("list_servers", json!({}), Duration::from_secs(2))
+        .unwrap();
+    client
+        .request("start", json!({"server": "ALPHA"}), Duration::from_secs(2))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_log = false;
+    while Instant::now() < deadline {
+        if let Some(event) = client
+            .recv_event_timeout(Duration::from_millis(100))
+            .unwrap()
+        {
+            if event["event"] == "log" && event["line"] == "Done (1.0s)! ready" {
+                saw_log = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_log, "client should receive pushed server logs");
+    client
+        .request(
+            "stop",
+            json!({"server": "ALPHA", "timeout": 2.0}),
+            Duration::from_secs(3),
+        )
+        .unwrap();
 }
 
 #[test]
