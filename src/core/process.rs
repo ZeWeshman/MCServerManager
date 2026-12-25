@@ -779,42 +779,15 @@ fn spawn_conpty_server(
     args: &[String],
 ) -> io::Result<(Arc<Run>, Box<dyn Read + Send>)> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-    use windows_sys::Win32::System::LibraryLoader::{
-        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-    };
 
-    // portable-pty 0.9 first loads kernel32.dll, then probes for an optional
-    // `conpty.dll` by bare filename. On recent Windows versions a conpty.dll
-    // may also exist in System32; loading that one without its matching
-    // OpenConsole host can make the child fail during DLL initialization
-    // (STATUS_DLL_INIT_FAILED / 0xC0000142). Only allow an app-local copy
-    // during this probe, so portable-pty falls back to the inbox kernel32
-    // implementation unless the application deliberately ships its own pair.
-    // kernel32.dll is already loaded in every process, so its initial lookup
-    // still succeeds even with the restricted search path.
-    let dll_search_configured = unsafe {
-        SetDefaultDllDirectories(
-            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
-        )
-    };
-    if dll_search_configured == 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let pair_result = native_pty_system().openpty(PtySize {
-        rows: 24,
-        cols: 200,
-        pixel_width: 0,
-        pixel_height: 0,
-    });
-
-    // Restore the normal safe search set immediately; the ConPTY function
-    // pointers now refer to the already-loaded implementation.
-    let restored = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
-    if restored == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let pair = pair_result.map_err(io::Error::other)?;
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(io::Error::other)?;
 
     let mut command = CommandBuilder::new(program);
     command.args(args);

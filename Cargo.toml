@@ -42,8 +42,7 @@ rustyline = "16"
 ctrlc = "3.4"
 
 [target.'cfg(windows)'.dependencies]
-portable-pty = "0.9"
-windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
+portable-pty = "=0.8.1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
