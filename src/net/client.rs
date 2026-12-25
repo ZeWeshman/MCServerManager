@@ -8,12 +8,12 @@
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::core::{
     servers_from_config, Config, CoreEvent, ServerControl, ServerInfo, ServerSpec, Usage,
@@ -32,6 +32,35 @@ pub struct NetworkClient {
     events: Mutex<Receiver<Value>>,
     connected: Arc<AtomicBool>,
     request_counter: AtomicU64,
+}
+
+#[derive(Clone)]
+struct BackendLaunch {
+    executable: std::path::PathBuf,
+    config_path: std::path::PathBuf,
+}
+
+impl BackendLaunch {
+    fn spawn(&self) -> Result<Child, String> {
+        let mut command = ProcessCommand::new(&self.executable);
+        command
+            .arg("--config")
+            .arg(&self.config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        command.spawn().map_err(|error| {
+            format!(
+                "could not start backend '{}': {error}",
+                self.executable.display()
+            )
+        })
+    }
 }
 
 enum Command {
@@ -57,9 +86,10 @@ enum Command {
 
 impl NetworkClient {
     /// Connect to the configured local backend, starting the companion
-    /// `mcmanager-net` process if no backend is listening yet. The daemon is
-    /// independent of the frontend lifetime, so other frontends can attach
-    /// after this one exits.
+    /// `mcmanager-net` process if no backend is listening yet. While this
+    /// client remains alive, it also restarts a locally managed daemon if it
+    /// crashes. The daemon itself is independent of frontend lifetime, so
+    /// other frontends can attach after this one exits.
     pub fn connect_or_start(config_path: &Path, config: &Config) -> Result<Arc<Self>, String> {
         let host = match config.network.host.as_str() {
             "0.0.0.0" => "127.0.0.1",
@@ -82,10 +112,6 @@ impl NetworkClient {
             host.to_string()
         };
         let url = format!("ws://{authority}:{}", config.network.port);
-        if let Ok(client) = Self::connect(&url, config.network.token.as_deref()) {
-            return Ok(Arc::new(client));
-        }
-
         let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let sibling = current_exe.parent().map(|parent| {
             parent.join(if cfg!(windows) {
@@ -97,29 +123,24 @@ impl NetworkClient {
         let executable = sibling
             .filter(|path| path.is_file())
             .unwrap_or_else(|| Path::new("mcmanager-net").to_path_buf());
-        let mut command = ProcessCommand::new(&executable);
-        command
-            .arg("--config")
-            .arg(config_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
+        let launch = BackendLaunch {
+            executable,
+            config_path: config_path.to_path_buf(),
+        };
+        if let Ok(client) =
+            Self::connect_internal(&url, config.network.token.as_deref(), Some(launch.clone()))
         {
-            use std::os::windows::process::CommandExt;
-            // A GUI launch should not flash a separate console for the daemon.
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            return Ok(Arc::new(client));
         }
-        let mut child = command.spawn().map_err(|error| {
-            format!(
-                "could not start backend '{}': {error}",
-                executable.display()
-            )
-        })?;
+        let mut child = launch.spawn()?;
 
         let mut last_error = String::new();
         for _ in 0..100 {
-            match Self::connect(&url, config.network.token.as_deref()) {
+            match Self::connect_internal(
+                &url,
+                config.network.token.as_deref(),
+                Some(launch.clone()),
+            ) {
                 Ok(client) => return Ok(Arc::new(client)),
                 Err(error) => last_error = error,
             }
@@ -127,7 +148,11 @@ impl NetworkClient {
                 Ok(Some(status)) => {
                     // Another frontend may have won the startup race and bound
                     // the port just before this child exited with EADDRINUSE.
-                    if let Ok(client) = Self::connect(&url, config.network.token.as_deref()) {
+                    if let Ok(client) = Self::connect_internal(
+                        &url,
+                        config.network.token.as_deref(),
+                        Some(launch.clone()),
+                    ) {
                         return Ok(Arc::new(client));
                     }
                     return Err(format!(
@@ -156,6 +181,14 @@ impl NetworkClient {
     /// token, it is sent as the first application frame before the I/O worker
     /// starts. This method performs the initial connection handshake.
     pub fn connect(url: &str, token: Option<&str>) -> Result<Self, String> {
+        Self::connect_internal(url, token, None)
+    }
+
+    fn connect_internal(
+        url: &str,
+        token: Option<&str>,
+        backend_launch: Option<BackendLaunch>,
+    ) -> Result<Self, String> {
         let socket = connect_socket(url, token)?;
 
         let (command_tx, command_rx) = mpsc::channel();
@@ -171,6 +204,7 @@ impl NetworkClient {
                     socket,
                     reconnect_url,
                     reconnect_token,
+                    backend_launch,
                     command_rx,
                     event_tx,
                     worker_connected,
@@ -347,13 +381,15 @@ fn connect_socket(
     Ok(socket)
 }
 
-/// Keep the frontend connection alive across backend restarts. Pending
+/// Keep the frontend connection alive across backend restarts. Locally
+/// managed backends are relaunched with a cooldown if they disappear. Pending
 /// requests from a lost session fail explicitly; subscriptions are replayed
 /// on the next session so pushed state resumes without restarting the UI.
 fn run_io(
     initial_socket: WebSocket<MaybeTlsStream<TcpStream>>,
     url: String,
     token: Option<String>,
+    backend_launch: Option<BackendLaunch>,
     commands: Receiver<Command>,
     events: Sender<Value>,
     connected: Arc<AtomicBool>,
@@ -361,6 +397,8 @@ fn run_io(
     let mut socket = Some(initial_socket);
     let mut subscriptions = std::collections::HashSet::<String>::new();
     let mut reconnect_id = 0u64;
+    let mut restart_child: Option<Child> = None;
+    let mut next_restart_attempt = Instant::now();
 
     loop {
         let active_socket = if let Some(socket) = socket.take() {
@@ -413,7 +451,23 @@ fn run_io(
                 }
                 match connect_socket(&url, token.as_deref()) {
                     Ok(socket) => break socket,
-                    Err(_) => continue,
+                    Err(_) => {
+                        if let Some(child) = restart_child.as_mut() {
+                            match child.try_wait() {
+                                Ok(Some(_)) | Err(_) => restart_child = None,
+                                Ok(None) => {}
+                            }
+                        }
+                        if restart_child.is_none() && Instant::now() >= next_restart_attempt {
+                            if let Some(launch) = &backend_launch {
+                                restart_child = launch.spawn().ok();
+                                // Avoid a tight spawn loop if the daemon exits
+                                // immediately (bad config, occupied port, etc.).
+                                next_restart_attempt = Instant::now() + Duration::from_secs(5);
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         };
