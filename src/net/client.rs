@@ -450,7 +450,43 @@ fn run_io(
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 match connect_socket(&url, token.as_deref()) {
-                    Ok(socket) => break socket,
+                    Ok(socket) => {
+                        // A connection can become available between two
+                        // recv_timeout calls. Drain commands already queued
+                        // during the outage before taking the replay snapshot,
+                        // otherwise the reconnect can race a later unsubscribe.
+                        loop {
+                            match commands.try_recv() {
+                                Ok(Command::Subscribe {
+                                    servers, response, ..
+                                }) => {
+                                    subscriptions.extend(servers);
+                                    let _ = response
+                                        .send(Err("network connection is reconnecting".into()));
+                                }
+                                Ok(Command::Unsubscribe {
+                                    servers, response, ..
+                                }) => {
+                                    for server in servers {
+                                        subscriptions.remove(&server);
+                                    }
+                                    let _ = response
+                                        .send(Err("network connection is reconnecting".into()));
+                                }
+                                Ok(Command::Request { response, .. }) => {
+                                    let _ = response
+                                        .send(Err("network connection is reconnecting".into()));
+                                }
+                                Ok(Command::CancelPending(_)) => {}
+                                Ok(Command::Close) | Err(TryRecvError::Disconnected) => {
+                                    connected.store(false, Ordering::SeqCst);
+                                    return;
+                                }
+                                Err(TryRecvError::Empty) => break,
+                            }
+                        }
+                        break socket;
+                    }
                     Err(_) => {
                         if let Some(child) = restart_child.as_mut() {
                             match child.try_wait() {
@@ -1188,7 +1224,39 @@ mod tests {
                     replay.get("type").and_then(Value::as_str),
                     Some("subscribe")
                 );
-                assert_eq!(replay.get("servers").unwrap(), &json!(["BETA"]));
+                let mut active_subscriptions = replay
+                    .get("servers")
+                    .and_then(Value::as_array)
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<std::collections::HashSet<_>>();
+                acknowledge(&mut second, &replay);
+
+                // Reconnection may happen between the offline subscribe and
+                // unsubscribe calls. In that case the initial replay can
+                // legitimately contain ALPHA, followed by a live unsubscribe.
+                // Process subscription messages until the server has the final
+                // desired set, regardless of which side of reconnect they land on.
+                while active_subscriptions != ["BETA".to_string()].into() {
+                    let update = read_json(&mut second);
+                    let servers = update.get("servers").and_then(Value::as_array).unwrap();
+                    match update.get("type").and_then(Value::as_str) {
+                        Some("subscribe") => {
+                            for server in servers.iter().filter_map(Value::as_str) {
+                                active_subscriptions.insert(server.to_string());
+                            }
+                        }
+                        Some("unsubscribe") => {
+                            for server in servers.iter().filter_map(Value::as_str) {
+                                active_subscriptions.remove(server);
+                            }
+                        }
+                        other => panic!("unexpected subscription update: {other:?}"),
+                    }
+                    acknowledge(&mut second, &update);
+                }
                 reconnected_tx.send(()).unwrap();
                 second.send(Message::text(json!({
                 "type": "event", "event": "status", "server": "BETA", "status": "running"
