@@ -35,6 +35,7 @@ use super::events::CoreEvent;
 use super::resources::descendant_pids;
 use super::resources::{ResourceMonitor, Usage};
 use super::util::{lock, unix_now};
+use super::{mods::toggle_entry, properties::write_properties};
 
 /// Vanilla/Forge/NeoForge/Fabric (and Velocity, which mimics the same
 /// phrasing) all print this once startup actually finishes. Overridable per
@@ -187,6 +188,8 @@ struct ServerState {
     run: Option<Arc<Run>>,
     pending_exit_code: Option<i32>,
     started_at: f64,
+    pending_properties: Vec<(String, String)>,
+    pending_mods: Vec<(String, String, bool)>,
 }
 
 pub struct Server {
@@ -398,6 +401,10 @@ impl ServerManager {
             self.log(name, "[unknown server]");
             return;
         };
+        if let Some(previous) = server.current_run().filter(|run| run.poll_exit().is_some()) {
+            previous.wait_reader_done(READER_JOIN_WAIT);
+            self.apply_pending_changes(&server);
+        }
         let mut state = lock(&server.state);
         if state.run.as_ref().is_some_and(|r| r.poll_exit().is_none()) {
             drop(state);
@@ -468,6 +475,7 @@ impl ServerManager {
         }
 
         let code = run.wait_exit(None).unwrap_or(-1);
+        self.apply_pending_changes(server);
         lock(&self.inner.resources).forget(name);
 
         if !self.inner.shutdown.load(Ordering::SeqCst) {
@@ -511,6 +519,147 @@ impl ServerManager {
         });
     }
 
+    /// Save server.properties immediately when stopped, or stage the updates
+    /// for the next process exit when the server is running. Returns true if staged.
+    pub fn save_properties(&self, name: &str, updates: &[(String, String)]) -> io::Result<bool> {
+        let server = self.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown server: {name}"))
+        })?;
+        if let Some(previous) = server.current_run().filter(|run| run.poll_exit().is_some()) {
+            previous.wait_reader_done(READER_JOIN_WAIT);
+            self.apply_pending_changes(&server);
+        }
+        let mut state = lock(&server.state);
+        if state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.poll_exit().is_none())
+        {
+            for (key, value) in updates {
+                match state
+                    .pending_properties
+                    .iter_mut()
+                    .find(|(existing, _)| existing == key)
+                {
+                    Some(entry) => entry.1 = value.clone(),
+                    None => state.pending_properties.push((key.clone(), value.clone())),
+                }
+            }
+            drop(state);
+            self.log(name, "[server.properties changes scheduled for next stop]");
+            return Ok(true);
+        }
+        drop(state);
+        write_properties(
+            &Path::new(&server.spec.cwd).join("server.properties"),
+            updates,
+        )?;
+        Ok(false)
+    }
+
+    /// Toggle a mod/plugin immediately when stopped, or stage its desired state
+    /// for the next process exit. Repeated toggles replace the earlier request.
+    pub fn toggle_mod(
+        &self,
+        name: &str,
+        kind: &str,
+        mod_name: &str,
+        enabled: bool,
+    ) -> io::Result<bool> {
+        if kind != "mods" && kind != "plugins" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kind must be mods or plugins",
+            ));
+        }
+        let server = self.get(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown server: {name}"))
+        })?;
+        if let Some(previous) = server.current_run().filter(|run| run.poll_exit().is_some()) {
+            previous.wait_reader_done(READER_JOIN_WAIT);
+            self.apply_pending_changes(&server);
+        }
+        if !mod_name.ends_with(".jar") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a .jar file: {mod_name:?}"),
+            ));
+        }
+        let mut state = lock(&server.state);
+        if state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.poll_exit().is_none())
+        {
+            match state
+                .pending_mods
+                .iter_mut()
+                .find(|(k, n, _)| k == kind && n == mod_name)
+            {
+                Some(entry) => entry.2 = enabled,
+                None => state
+                    .pending_mods
+                    .push((kind.to_string(), mod_name.to_string(), enabled)),
+            }
+            drop(state);
+            self.log(
+                name,
+                format!(
+                    "[{kind}/{mod_name} {} scheduled for next stop]",
+                    if enabled { "enable" } else { "disable" }
+                ),
+            );
+            return Ok(true);
+        }
+        drop(state);
+        toggle_entry(Path::new(&server.spec.cwd), kind, mod_name, enabled)?;
+        Ok(false)
+    }
+
+    fn apply_pending_changes(&self, server: &Arc<Server>) {
+        let (properties, mods) = {
+            let mut state = lock(&server.state);
+            (
+                std::mem::take(&mut state.pending_properties),
+                std::mem::take(&mut state.pending_mods),
+            )
+        };
+        if properties.is_empty() && mods.is_empty() {
+            return;
+        }
+        let cwd = Path::new(&server.spec.cwd);
+        if !properties.is_empty() {
+            match write_properties(&cwd.join("server.properties"), &properties) {
+                Ok(()) => self.log(
+                    &server.spec.name,
+                    format!(
+                        "[applied {} scheduled server.properties change(s)]",
+                        properties.len()
+                    ),
+                ),
+                Err(error) => self.log(
+                    &server.spec.name,
+                    format!("[failed to apply scheduled server.properties changes: {error}]"),
+                ),
+            }
+        }
+        for (kind, name, enabled) in mods {
+            match toggle_entry(cwd, &kind, &name, enabled) {
+                Ok(()) => self.log(
+                    &server.spec.name,
+                    format!(
+                        "[applied scheduled {kind} change: {name} {}]",
+                        if enabled { "enabled" } else { "disabled" }
+                    ),
+                ),
+                Err(error) => self.log(
+                    &server.spec.name,
+                    format!("[failed to apply scheduled {kind} change for {name}: {error}]"),
+                ),
+            }
+        }
+    }
+
     pub fn send(&self, name: &str, text: &str) {
         let Some(run) = self.get(name).and_then(|s| s.running_run()) else {
             self.log(name, "[not responding]");
@@ -538,7 +687,10 @@ impl ServerManager {
             self.log(name, "[not responding]");
         }
         match run.wait_exit(Some(timeout)) {
-            Some(_) => run.wait_reader_done(READER_JOIN_WAIT),
+            Some(_) => {
+                run.wait_reader_done(READER_JOIN_WAIT);
+                self.apply_pending_changes(&server);
+            }
             None => {
                 self.log(name, "[did not stop in time]");
                 // From here on an exit is no longer "expected".
@@ -624,7 +776,10 @@ impl ServerManager {
         }
         for server in &all {
             if let Some(run) = server.current_run() {
-                run.wait_exit(Some(timeout));
+                if run.wait_exit(Some(timeout)).is_some() {
+                    run.wait_reader_done(READER_JOIN_WAIT);
+                    self.apply_pending_changes(server);
+                }
             }
         }
         self.force_kill_all();
@@ -641,7 +796,10 @@ impl ServerManager {
         }
         for server in &all {
             if let Some(run) = server.current_run() {
-                run.wait_exit(Some(Duration::from_secs(10)));
+                if run.wait_exit(Some(Duration::from_secs(10))).is_some() {
+                    run.wait_reader_done(READER_JOIN_WAIT);
+                    self.apply_pending_changes(server);
+                }
             }
         }
     }
@@ -661,6 +819,9 @@ pub trait ServerControl: Send + Sync {
     fn stop_resource_poller(&self);
     fn start(&self, name: &str);
     fn send(&self, name: &str, text: &str);
+    fn save_properties(&self, name: &str, updates: &[(String, String)]) -> io::Result<bool>;
+    fn toggle_mod(&self, name: &str, kind: &str, mod_name: &str, enabled: bool)
+        -> io::Result<bool>;
     fn stop(&self, name: &str, timeout: Duration);
     fn stop_background(&self, name: &str, timeout: Duration);
     fn kill(&self, name: &str);
@@ -704,6 +865,18 @@ impl ServerControl for ServerManager {
     }
     fn send(&self, name: &str, text: &str) {
         ServerManager::send(self, name, text)
+    }
+    fn save_properties(&self, name: &str, updates: &[(String, String)]) -> io::Result<bool> {
+        ServerManager::save_properties(self, name, updates)
+    }
+    fn toggle_mod(
+        &self,
+        name: &str,
+        kind: &str,
+        mod_name: &str,
+        enabled: bool,
+    ) -> io::Result<bool> {
+        ServerManager::toggle_mod(self, name, kind, mod_name, enabled)
     }
     fn stop(&self, name: &str, timeout: Duration) {
         ServerManager::stop(self, name, timeout)

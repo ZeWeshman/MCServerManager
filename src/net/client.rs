@@ -899,6 +899,40 @@ impl ServerControl for RemoteServerManager {
     fn send(&self, name: &str, text: &str) {
         self.queue("send", json!({"server": name, "text": text}));
     }
+    fn save_properties(&self, name: &str, updates: &[(String, String)]) -> std::io::Result<bool> {
+        let value = self
+            .client
+            .request(
+                "save_properties",
+                json!({"server": name, "properties": updates}),
+                Duration::from_secs(5),
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(value
+            .get("scheduled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+    fn toggle_mod(
+        &self,
+        name: &str,
+        kind: &str,
+        mod_name: &str,
+        enabled: bool,
+    ) -> std::io::Result<bool> {
+        let value = self
+            .client
+            .request(
+                "toggle_mod",
+                json!({"server": name, "kind": kind, "mod": mod_name, "enabled": enabled}),
+                Duration::from_secs(5),
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(value
+            .get("scheduled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
     fn stop(&self, name: &str, timeout: Duration) {
         self.queue(
             "stop",

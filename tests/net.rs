@@ -272,13 +272,18 @@ fn existing_tui_can_attach_to_the_shared_backend() {
         "example.jar"
     );
     app.panes[0].set_props_cell(0, 1, "updated remotely".into());
-    app.panes[0].save_properties(&mut app.toasts);
+    app.panes[0].save_properties(app.manager.as_ref(), &mut app.toasts);
     assert!(
         fs::read_to_string(dir.path().join("ALPHA/server.properties"))
             .unwrap()
             .contains("motd=updated remotely")
     );
-    app.panes[0].toggle_mod(mcmanager::tui::action::Section::Mods, 0, &mut app.toasts);
+    app.panes[0].toggle_mod(
+        mcmanager::tui::action::Section::Mods,
+        0,
+        app.manager.as_ref(),
+        &mut app.toasts,
+    );
     assert!(dir.path().join("ALPHA/mods/example.jar.disabled").exists());
 
     app.active = 1;
@@ -400,7 +405,7 @@ fn existing_gui_can_attach_to_the_shared_backend() {
     );
     app.panels[0].props.as_mut().unwrap()[0].1 = "saved remotely".into();
     assert!(
-        matches!(app.panels[0].save_properties(), PanelEvent::Message { title, .. } if title == "Saved")
+        matches!(app.panels[0].save_properties(app.manager.as_ref()), PanelEvent::Message { title, .. } if title == "Saved")
     );
     assert!(
         fs::read_to_string(dir.path().join("ALPHA/server.properties"))
@@ -408,7 +413,7 @@ fn existing_gui_can_attach_to_the_shared_backend() {
             .contains("motd=saved remotely")
     );
     assert!(app.panels[0]
-        .toggle_mod("mods", "example.jar", false)
+        .toggle_mod("mods", "example.jar", false, app.manager.as_ref())
         .is_none());
     assert!(dir.path().join("ALPHA/mods/example.jar.disabled").exists());
 
@@ -845,7 +850,7 @@ fn crash_events_carry_the_exit_code_and_status_says_crashed() {
 }
 
 #[test]
-fn mods_listing_and_toggling_with_the_running_guard() {
+fn mods_listing_and_toggling_can_be_scheduled_while_running() {
     let rig = Rig::new(None);
     let mut ws = rig.connect();
     let listed = request(
@@ -877,17 +882,25 @@ fn mods_listing_and_toggling_with_the_running_guard() {
     while !rig.frontend.manager.info("ALPHA").unwrap().running && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let refused = request(
+    let scheduled = request(
         &mut ws,
         "4",
         "toggle_mod",
         json!({"server": "ALPHA", "kind": "mods", "mod": "sodium.jar", "enabled": true}),
     );
-    assert_eq!(refused["ok"], false);
-    assert_eq!(
-        refused["error"],
-        "ALPHA is running; stop it before toggling mods/plugins"
-    );
+    assert_eq!(scheduled["ok"], true);
+    assert_eq!(scheduled["result"]["scheduled"], true);
+    assert!(rig
+        .dir
+        .path()
+        .join("ALPHA/mods/sodium.jar.disabled")
+        .is_file());
+    request(&mut ws, "5", "stop", json!({"server": "ALPHA"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.dir.path().join("ALPHA/mods/sodium.jar").is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rig.dir.path().join("ALPHA/mods/sodium.jar").is_file());
 }
 
 #[test]

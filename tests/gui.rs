@@ -287,7 +287,7 @@ fn search_finds_lines_and_reports_the_count() {
 }
 
 #[test]
-fn properties_save_flow_and_the_running_guard() {
+fn properties_save_flow_schedules_changes_while_running() {
     let (w, mut h) = rig(&["ALPHA"]);
     fs::write(
         w.path("ALPHA/server.properties"),
@@ -308,15 +308,23 @@ fn properties_save_flow_and_the_running_guard() {
     click(&mut h, "OK");
 
     start_and_wait(&mut h);
+    h.state_mut().panels[0].props.as_mut().unwrap()[0].1 = "true".into();
     click(&mut h, "Save server.properties");
     assert!(h
-        .query_by_label_contains("is running; stop it before editing")
+        .query_by_label("server.properties changes will be applied when the server stops.")
         .is_some());
+    click(&mut h, "OK");
+    assert!(fs::read_to_string(w.path("ALPHA/server.properties"))
+        .unwrap()
+        .contains("pvp=false"));
     shutdown(&mut h);
+    assert!(fs::read_to_string(w.path("ALPHA/server.properties"))
+        .unwrap()
+        .contains("pvp=true"));
 }
 
 #[test]
-fn mods_checkbox_renames_the_file_and_is_locked_while_running() {
+fn mods_checkbox_schedules_changes_while_running() {
     let (w, mut h) = rig(&["ALPHA"]);
     fs::create_dir(w.path("ALPHA/mods")).unwrap();
     fs::write(w.path("ALPHA/mods/sodium.jar"), "x").unwrap();
@@ -337,9 +345,13 @@ fn mods_checkbox_renames_the_file_and_is_locked_while_running() {
     h.step();
     assert!(
         w.path("ALPHA/mods/sodium.jar").is_file(),
-        "a running server's mods are read-only"
+        "the running process keeps using the current mod file until it stops"
     );
     shutdown(&mut h);
+    assert!(
+        w.path("ALPHA/mods/sodium.jar.disabled").is_file(),
+        "the queued change is applied after shutdown"
+    );
 }
 
 #[test]

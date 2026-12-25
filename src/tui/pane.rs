@@ -13,9 +13,8 @@ use serde_json::{json, Value};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::core::{
-    list_mod_entries, read_properties, render_sparkline, toggle_mod_entry, write_properties,
-    CompanionClient, CoreEvent, ModEntry, ServerControl, ServerInfo, ServerSpec, TickHistory,
-    Usage,
+    list_mod_entries, read_properties, render_sparkline, CompanionClient, CoreEvent, ModEntry,
+    ServerControl, ServerInfo, ServerSpec, TickHistory, Usage,
 };
 
 use super::action::Section;
@@ -583,14 +582,7 @@ impl ServerPane {
         }
     }
 
-    pub fn save_properties(&mut self, toasts: &mut Toasts) {
-        if self.running {
-            toasts.warn(format!(
-                "{} is running; stop it before editing properties.",
-                self.spec.name
-            ));
-            return;
-        }
+    pub fn save_properties(&mut self, manager: &dyn ServerControl, toasts: &mut Toasts) {
         let Some(props) = &self.props else { return };
         let result = if let Some(client) = &self.remote_client {
             client
@@ -599,13 +591,22 @@ impl ServerPane {
                     json!({"server": self.spec.name, "properties": props.rows}),
                     Duration::from_secs(5),
                 )
-                .map(|_| ())
+                .map(|value| {
+                    value
+                        .get("scheduled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
                 .map_err(std::io::Error::other)
         } else {
-            write_properties(&self.cwd().join("server.properties"), &props.rows)
+            manager.save_properties(&self.spec.name, &props.rows)
         };
         match result {
-            Ok(()) => toasts.info(format!("{} server.properties saved.", self.spec.name)),
+            Ok(true) => toasts.info(format!(
+                "{} server.properties changes scheduled for next stop.",
+                self.spec.name
+            )),
+            Ok(false) => toasts.info(format!("{} server.properties saved.", self.spec.name)),
             Err(err) => toasts.error(format!("Couldn't save server.properties: {err}")),
         }
     }
@@ -724,10 +725,14 @@ impl ServerPane {
         }
     }
 
-    pub fn toggle_mod(&mut self, section: Section, index: usize, toasts: &mut Toasts) {
-        let running = self.running;
+    pub fn toggle_mod(
+        &mut self,
+        section: Section,
+        index: usize,
+        manager: &dyn ServerControl,
+        toasts: &mut Toasts,
+    ) {
         let server = self.spec.name.clone();
-        let cwd = PathBuf::from(&self.spec.cwd);
         let Some((name, enable)) = self.mods_section(section).and_then(|list| {
             list.entries
                 .get(index)
@@ -735,38 +740,28 @@ impl ServerPane {
         }) else {
             return;
         };
-        if running {
-            toasts.warn(format!(
-                "{server} is running; stop it before toggling {}.",
-                section.kind()
-            ));
-            return;
-        }
         let result = if let Some(client) = &self.remote_client {
-            client
-                .request(
-                    "toggle_mod",
-                    json!({
-                        "server": server, "kind": section.kind(), "mod": name, "enabled": enable
-                    }),
-                    Duration::from_secs(5),
-                )
-                .map(|_| ())
+            client.request("toggle_mod", json!({"server": server, "kind": section.kind(), "mod": name, "enabled": enable}), Duration::from_secs(5))
+                .map(|value| value.get("scheduled").and_then(Value::as_bool).unwrap_or(false))
                 .map_err(std::io::Error::other)
         } else {
-            toggle_mod_entry(&cwd, section.kind(), &name, enable)
+            manager.toggle_mod(&server, section.kind(), &name, enable)
         };
         match result {
-            Ok(()) => {
+            Ok(scheduled) => {
                 if let Some(list) = self.mods_section(section) {
                     if let Some(entry) = list.entries.get_mut(index) {
                         entry.enabled = enable;
                     }
                 }
-                toasts.info(format!(
-                    "{name} {}.",
-                    if enable { "enabled" } else { "disabled" }
-                ));
+                toasts.info(if scheduled {
+                    format!(
+                        "{name} {} scheduled for next stop.",
+                        if enable { "enable" } else { "disable" }
+                    )
+                } else {
+                    format!("{name} {}.", if enable { "enabled" } else { "disabled" })
+                });
             }
             Err(err) => toasts.error(format!("Couldn't toggle {name}: {err}")),
         }
@@ -880,7 +875,7 @@ impl ServerPane {
             KeyCode::Right => props.col = 1,
             KeyCode::Enter => return self.activate_props_cell(ctx.toasts),
             KeyCode::Char('r') => self.reload_properties(),
-            KeyCode::Char('s') => self.save_properties(ctx.toasts),
+            KeyCode::Char('s') => self.save_properties(ctx.manager, ctx.toasts),
             KeyCode::Esc => self.collapse_focused(),
             _ => {}
         }
@@ -897,7 +892,7 @@ impl ServerPane {
             KeyCode::Down => list.cursor = (list.cursor + 1).min(last),
             KeyCode::Char(' ') | KeyCode::Enter => {
                 let index = list.cursor;
-                self.toggle_mod(section, index, ctx.toasts);
+                self.toggle_mod(section, index, ctx.manager, ctx.toasts);
             }
             KeyCode::Char('r') => self.reload_mod_list(section),
             KeyCode::Esc => self.collapse_focused(),
@@ -1046,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn properties_toggle_numbers_and_save_rules() {
+    fn properties_toggle_numbers_and_save() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("server.properties"),
@@ -1090,16 +1085,12 @@ mod tests {
             PaneOutcome::Modal(Modal::ValueEdit(_))
         ));
 
-        // saving refuses while running, works when stopped
+        let manager = crate::core::ServerManager::new(std::sync::mpsc::channel().0);
+        manager.load(vec![pane.spec.clone()]);
         pane.running = true;
-        pane.save_properties(&mut toasts);
-        assert!(
-            std::fs::read_to_string(dir.path().join("server.properties"))
-                .unwrap()
-                .contains("pvp=true")
-        );
+        pane.save_properties(&manager, &mut toasts);
         pane.running = false;
-        pane.save_properties(&mut toasts);
+        pane.save_properties(&manager, &mut toasts);
         assert!(
             std::fs::read_to_string(dir.path().join("server.properties"))
                 .unwrap()
@@ -1108,17 +1099,16 @@ mod tests {
     }
 
     #[test]
-    fn mods_toggle_only_while_stopped() {
+    fn mods_toggle_uses_the_shared_manager() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("mods")).unwrap();
         std::fs::write(dir.path().join("mods/a.jar"), b"x").unwrap();
         let mut pane = pane_in(dir.path());
         let mut toasts = Toasts::default();
+        let manager = crate::core::ServerManager::new(std::sync::mpsc::channel().0);
+        manager.load(vec![pane.spec.clone()]);
         pane.running = true;
-        pane.toggle_mod(Section::Mods, 0, &mut toasts);
-        assert!(dir.path().join("mods/a.jar").is_file());
-        pane.running = false;
-        pane.toggle_mod(Section::Mods, 0, &mut toasts);
+        pane.toggle_mod(Section::Mods, 0, &manager, &mut toasts);
         assert!(dir.path().join("mods/a.jar.disabled").is_file());
         assert!(!pane.mods.as_ref().unwrap().entries[0].enabled);
     }

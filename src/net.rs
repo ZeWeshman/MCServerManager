@@ -35,8 +35,7 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 use crate::core::util::lock;
 use crate::core::{
     find_latest_crash_report, list_mod_entries, read_properties, save_config, servers_from_config,
-    toggle_mod_entry, write_properties, Backend, Config, CoreEvent, ServerManager, ServerSpec,
-    Usage, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    Backend, Config, CoreEvent, ServerManager, ServerSpec, Usage, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
 };
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -510,13 +509,8 @@ impl NetworkFrontend {
             }
             "save_properties" => {
                 let name = text("server")?;
-                let spec = m
-                    .spec(&name)
-                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
-                if m.info(&name).is_some_and(|info| info.running) {
-                    return Err(format!(
-                        "{name} is running; stop it before editing server.properties"
-                    ));
+                if m.spec(&name).is_none() {
+                    return Err(format!("unknown server: '{name}'"));
                 }
                 let updates = params
                     .get("properties")
@@ -532,12 +526,10 @@ impl NetworkFrontend {
                     let value = pair[1].as_str().ok_or("property value must be a string")?;
                     pairs.push((key.to_string(), value.to_string()));
                 }
-                write_properties(
-                    &std::path::Path::new(&spec.cwd).join("server.properties"),
-                    &pairs,
-                )
-                .map_err(|error| error.to_string())?;
-                Ok(Value::Null)
+                let scheduled = m
+                    .save_properties(&name, &pairs)
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({"scheduled": scheduled}))
             }
             "get_crash_report" => {
                 let name = text("server")?;
@@ -635,26 +627,17 @@ impl NetworkFrontend {
             }
             "toggle_mod" => {
                 let name = text("server")?;
-                let spec = m.spec(&name).ok_or_else(|| format!("'{name}'"))?;
-                if m.info(&name).is_some_and(|i| i.running) {
-                    // Same guard the TUI enforces: never rename a file the
-                    // running process might currently hold open.
-                    return Err(format!(
-                        "{name} is running; stop it before toggling mods/plugins"
-                    ));
+                if m.spec(&name).is_none() {
+                    return Err(format!("'{name}'"));
                 }
                 let enabled = params
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .ok_or("'enabled'")?;
-                toggle_mod_entry(
-                    std::path::Path::new(&spec.cwd),
-                    &text("kind")?,
-                    &text("mod")?,
-                    enabled,
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(Value::Null)
+                let scheduled = m
+                    .toggle_mod(&name, &text("kind")?, &text("mod")?, enabled)
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({"scheduled": scheduled}))
             }
             "complete" => {
                 let name = text("server")?;

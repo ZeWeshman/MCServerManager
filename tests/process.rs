@@ -281,3 +281,47 @@ fn output_arrives_line_by_line_with_ansi_intact_and_crlf_trimmed() {
     assert_eq!(lines[0], "\u{1b}[31mred\u{1b}[0m text");
     assert_eq!(lines[1], "no newline at end");
 }
+
+#[cfg(unix)]
+#[test]
+fn running_server_changes_are_staged_and_applied_after_stop() {
+    use mcmanager::core::{ServerManager, ServerSpec};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.properties"), "motd=before\n").unwrap();
+    std::fs::create_dir(dir.path().join("mods")).unwrap();
+    std::fs::write(dir.path().join("mods/example.jar"), b"mod").unwrap();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let manager = ServerManager::new(tx);
+    let command = "while IFS= read -r line; do [ \"$line\" = stop ] && exit 0; done";
+    manager.load(vec![ServerSpec::new(
+        "TEST",
+        &["bash", "-c", command],
+        dir.path().to_str().unwrap(),
+    )]);
+    manager.start("TEST");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !manager.info("TEST").is_some_and(|info| info.running) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(manager.info("TEST").is_some_and(|info| info.running));
+    assert!(manager
+        .save_properties("TEST", &[("motd".into(), "after".into())])
+        .unwrap());
+    assert!(manager
+        .toggle_mod("TEST", "mods", "example.jar", false)
+        .unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("server.properties")).unwrap(),
+        "motd=before\n"
+    );
+    assert!(dir.path().join("mods/example.jar").exists());
+    manager.stop("TEST", Duration::from_secs(2));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("server.properties")).unwrap(),
+        "motd=after\n"
+    );
+    assert!(dir.path().join("mods/example.jar.disabled").exists());
+    assert!(!dir.path().join("mods/example.jar").exists());
+}

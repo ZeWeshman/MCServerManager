@@ -232,7 +232,7 @@ fn usage_unknown_and_empty_input_behave_like_the_original() {
 }
 
 #[test]
-fn props_read_set_and_refuse_while_running() {
+fn props_read_set_and_schedule_while_running() {
     let (d, cfg) = world(&["ALPHA", "BETA"]);
     fs::write(
         d.path().join("ALPHA/server.properties"),
@@ -261,8 +261,14 @@ fn props_read_set_and_refuse_while_running() {
     run(&app, "start alpha");
     wait_for_output(&out, "ready");
     run(&app, "props alpha motd Nope");
-    wait_for_output(&out, "ALPHA is running; refusing to edit server.properties");
-    app.manager.force_kill_all();
+    wait_for_output(&out, "ALPHA scheduled motd=Nope for next stop");
+    assert!(fs::read_to_string(d.path().join("ALPHA/server.properties"))
+        .unwrap()
+        .contains("motd=Hello there"));
+    app.execute(app.parse_command("stop"));
+    assert!(fs::read_to_string(d.path().join("ALPHA/server.properties"))
+        .unwrap()
+        .contains("motd=Nope"));
 }
 
 #[test]

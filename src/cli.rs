@@ -26,9 +26,8 @@ use rustyline::{Context, Editor, ExternalPrinter, Helper};
 
 use crate::core::{
     find_latest_crash_report, list_mod_entries, notify, read_properties, render_sparkline,
-    servers_from_config, toggle_mod_entry, write_properties, CompanionClient, CompletionBroker,
-    Config, CoreEvent, ModEntry, PlayitManager, ServerControl, ServerManager, ServerSpec,
-    TickHistory, STOP_ALL_TIMEOUT,
+    servers_from_config, CompanionClient, CompletionBroker, Config, CoreEvent, ModEntry,
+    PlayitManager, ServerControl, ServerManager, ServerSpec, TickHistory, STOP_ALL_TIMEOUT,
 };
 
 fn properties_from_value(value: Value) -> Vec<(String, String)> {
@@ -719,12 +718,6 @@ impl CliApp {
             }
             return;
         };
-        if self.manager.info(&name).is_some_and(|i| i.running) {
-            self.say(format!(
-                "{name} is running; refusing to edit server.properties"
-            ));
-            return;
-        }
         let update = vec![(key.to_string(), value.to_string())];
         let result = if let Some(client) = &self.remote_client {
             client
@@ -733,13 +726,19 @@ impl CliApp {
                     json!({"server": name, "properties": update}),
                     Duration::from_secs(5),
                 )
-                .map(|_| ())
+                .map(|value| {
+                    value
+                        .get("scheduled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
                 .map_err(std::io::Error::other)
         } else {
-            write_properties(&path, &update)
+            self.manager.save_properties(&name, &update)
         };
         match result {
-            Ok(()) => self.say(format!("{name} set {key}={value}")),
+            Ok(true) => self.say(format!("{name} scheduled {key}={value} for next stop")),
+            Ok(false) => self.say(format!("{name} set {key}={value}")),
             Err(err) => self.say(format!("{name}: couldn't write server.properties: {err}")),
         }
     }
@@ -823,10 +822,6 @@ impl CliApp {
             self.say(format!("Usage: {kind} <server> <n> on|off"));
             return;
         }
-        if self.manager.info(&name).is_some_and(|i| i.running) {
-            self.say(format!("{name} is running; refusing to toggle {kind}"));
-            return;
-        }
         let enable = action == "on";
         let result = if let Some(client) = &self.remote_client {
             client
@@ -835,13 +830,22 @@ impl CliApp {
                     json!({"server": name, "kind": kind, "mod": mod_name, "enabled": enable}),
                     Duration::from_secs(5),
                 )
-                .map(|_| ())
+                .map(|value| {
+                    value
+                        .get("scheduled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
                 .map_err(std::io::Error::other)
         } else {
-            toggle_mod_entry(cwd, kind, &mod_name, enable)
+            self.manager.toggle_mod(&name, kind, &mod_name, enable)
         };
         match result {
-            Ok(()) => self.say(format!("{name} {mod_name} {}", state(enable))),
+            Ok(true) => self.say(format!(
+                "{name} {mod_name} {} scheduled for next stop",
+                state(enable)
+            )),
+            Ok(false) => self.say(format!("{name} {mod_name} {}", state(enable))),
             Err(err) => self.say(format!("{name}: couldn't toggle {mod_name}: {err}")),
         }
     }

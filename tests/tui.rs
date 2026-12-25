@@ -291,7 +291,7 @@ fn force_kill_asks_first_and_defaults_to_cancel() {
 }
 
 #[test]
-fn properties_edit_save_flow_respects_the_running_state() {
+fn properties_edit_save_flow_when_stopped() {
     let (w, mut app) = World::new(&["ALPHA"]);
     fs::write(
         w.path("ALPHA/server.properties"),
@@ -333,7 +333,7 @@ fn properties_edit_save_flow_respects_the_running_state() {
 }
 
 #[test]
-fn mods_toggle_renames_files_only_while_stopped() {
+fn mods_toggle_schedules_changes_while_running() {
     let (w, mut app) = World::new(&["ALPHA"]);
     fs::create_dir(w.path("ALPHA/mods")).unwrap();
     fs::write(w.path("ALPHA/mods/a.jar"), "x").unwrap();
@@ -356,10 +356,14 @@ fn mods_toggle_renames_files_only_while_stopped() {
         "must not rename under a running server"
     );
     assert!(
-        render(&mut app).contains("ALPHA is running; stop it before"),
-        "toast explains the refusal"
+        render(&mut app).contains("scheduled for next stop"),
+        "toast explains the scheduled change"
     );
     shutdown(&mut app);
+    assert!(
+        w.path("ALPHA/mods/a.jar.disabled").is_file(),
+        "queued change is applied on shutdown"
+    );
 }
 
 #[test]

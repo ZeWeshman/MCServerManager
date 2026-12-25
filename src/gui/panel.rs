@@ -14,9 +14,8 @@ use serde_json::{json, Value};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextEdit, Ui};
 
 use crate::core::{
-    list_mod_entries, read_properties, render_sparkline, toggle_mod_entry, write_properties,
-    CompanionClient, CoreEvent, ModEntry, ServerControl, ServerInfo, ServerSpec, TickHistory,
-    Usage, STOP_TIMEOUT,
+    list_mod_entries, read_properties, render_sparkline, CompanionClient, CoreEvent, ModEntry,
+    ServerControl, ServerInfo, ServerSpec, TickHistory, Usage, STOP_TIMEOUT,
 };
 
 use super::{log, theme, widgets};
@@ -429,16 +428,7 @@ impl ServerPanel {
         self.props = Some(rows);
     }
 
-    pub fn save_properties(&self) -> PanelEvent {
-        if self.running {
-            return PanelEvent::Message {
-                title: "Server running".into(),
-                text: format!(
-                    "{} is running; stop it before editing server.properties.",
-                    self.spec.name
-                ),
-            };
-        }
+    pub fn save_properties(&self, manager: &dyn ServerControl) -> PanelEvent {
         let rows = self.props.clone().unwrap_or_default();
         let result = if let Some(client) = &self.remote_client {
             client
@@ -447,15 +437,28 @@ impl ServerPanel {
                     json!({"server": self.spec.name, "properties": rows}),
                     Duration::from_secs(5),
                 )
-                .map(|_| ())
+                .map(|value| {
+                    value
+                        .get("scheduled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
                 .map_err(std::io::Error::other)
         } else {
-            write_properties(&self.cwd().join("server.properties"), &rows)
+            manager.save_properties(&self.spec.name, &rows)
         };
         match result {
-            Ok(()) => PanelEvent::Message {
-                title: "Saved".into(),
-                text: "server.properties updated.".into(),
+            Ok(scheduled) => PanelEvent::Message {
+                title: if scheduled {
+                    "Scheduled".into()
+                } else {
+                    "Saved".into()
+                },
+                text: if scheduled {
+                    "server.properties changes will be applied when the server stops.".into()
+                } else {
+                    "server.properties updated.".into()
+                },
             },
             Err(err) => PanelEvent::Message {
                 title: "Couldn't save".into(),
@@ -497,30 +500,59 @@ impl ServerPanel {
         }
     }
 
-    /// Toggle one entry on disk. Refuses while the server is running.
-    pub fn toggle_mod(&mut self, kind: &str, name: &str, enable: bool) -> Option<PanelEvent> {
-        let event = if self.running {
-            Some(PanelEvent::Message {
-                title: "Server running".into(),
-                text: format!(
-                    "{} is running; stop it before toggling {kind}.",
-                    self.spec.name
-                ),
-            })
+    /// Toggle one entry immediately or schedule it for the server’s next stop.
+    pub fn toggle_mod(
+        &mut self,
+        kind: &str,
+        name: &str,
+        enable: bool,
+        manager: &dyn ServerControl,
+    ) -> Option<PanelEvent> {
+        let result = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "toggle_mod",
+                    json!({"server": self.spec.name, "kind": kind, "mod": name, "enabled": enable}),
+                    Duration::from_secs(5),
+                )
+                .map(|value| {
+                    value
+                        .get("scheduled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .map_err(std::io::Error::other)
         } else {
-            let result = if let Some(client) = &self.remote_client {
-                client.request("toggle_mod", json!({"server": self.spec.name, "kind": kind, "mod": name, "enabled": enable}), Duration::from_secs(5))
-                    .map(|_| ()).map_err(std::io::Error::other)
-            } else {
-                toggle_mod_entry(self.cwd(), kind, name, enable)
-            };
-            result.err().map(|err| PanelEvent::Message {
+            manager.toggle_mod(&self.spec.name, kind, name, enable)
+        };
+        let scheduled = matches!(result, Ok(true));
+        let event = match result {
+            Ok(scheduled) if scheduled => Some(PanelEvent::Message {
+                title: "Scheduled".into(),
+                text: format!(
+                    "{name} will be {} when the server stops.",
+                    if enable { "enabled" } else { "disabled" }
+                ),
+            }),
+            Ok(_) => None,
+            Err(err) => Some(PanelEvent::Message {
                 title: "Couldn't toggle".into(),
                 text: format!("Couldn't toggle {name}: {err}"),
-            })
+            }),
         };
-        // Either way the list should show what's really on disk.
         self.reload_mod_list(kind);
+        if scheduled {
+            let entries = match kind {
+                "mods" => self.mods.as_mut(),
+                "plugins" => self.plugins.as_mut(),
+                _ => None,
+            };
+            if let Some(entry) =
+                entries.and_then(|items| items.iter_mut().find(|entry| entry.name == name))
+            {
+                entry.enabled = enable;
+            }
+        }
         event
     }
 
@@ -566,7 +598,7 @@ impl ServerPanel {
                 .resizable(true)
                 .default_width(360.0)
                 .min_width(240.0)
-                .show_inside(ui, |ui| self.side_ui(ui, &mut events));
+                .show_inside(ui, |ui| self.side_ui(ui, manager, &mut events));
         }
         egui::TopBottomPanel::top(egui::Id::new(("controls", &name)))
             .show_inside(ui, |ui| self.controls_ui(ui, manager, &mut events));
@@ -714,7 +746,7 @@ impl ServerPanel {
         ui.add_space(2.0);
     }
 
-    fn side_ui(&mut self, ui: &mut Ui, events: &mut Vec<PanelEvent>) {
+    fn side_ui(&mut self, ui: &mut Ui, manager: &dyn ServerControl, events: &mut Vec<PanelEvent>) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -727,7 +759,7 @@ impl ServerPanel {
                                 self.reload_properties();
                             }
                             if ui.button("Save server.properties").clicked() {
-                                events.push(self.save_properties());
+                                events.push(self.save_properties(manager));
                             }
                         });
                         if let Some(rows) = &mut self.props {
@@ -751,38 +783,41 @@ impl ServerPanel {
                     });
                 }
                 for kind in ["mods", "plugins"] {
-                    self.mod_group_ui(ui, kind, events);
+                    self.mod_group_ui(ui, kind, manager, events);
                 }
             });
     }
 
-    fn mod_group_ui(&mut self, ui: &mut Ui, kind: &str, events: &mut Vec<PanelEvent>) {
+    fn mod_group_ui(
+        &mut self,
+        ui: &mut Ui,
+        kind: &str,
+        manager: &dyn ServerControl,
+        events: &mut Vec<PanelEvent>,
+    ) {
         let entries = match kind {
             "mods" => self.mods.clone(),
             _ => self.plugins.clone(),
         };
         let Some(entries) = entries else { return };
-        let running = self.running;
         let mut toggled: Option<(String, bool)> = None;
         let mut reload = false;
         ui.group(|ui| {
             ui.set_width(ui.available_width());
             ui.heading(kind);
-            ui.label("Check/uncheck to enable/disable. Only editable while stopped.");
-            ui.add_enabled_ui(!running, |ui| {
-                for entry in &entries {
-                    let mut enabled = entry.enabled;
-                    if ui.checkbox(&mut enabled, &entry.name).changed() {
-                        toggled = Some((entry.name.clone(), enabled));
-                    }
+            ui.label("Changes apply now when stopped, or on the next stop when running.");
+            for entry in &entries {
+                let mut enabled = entry.enabled;
+                if ui.checkbox(&mut enabled, &entry.name).changed() {
+                    toggled = Some((entry.name.clone(), enabled));
                 }
-            });
+            }
             if ui.button("Reload").clicked() {
                 reload = true;
             }
         });
         if let Some((name, enable)) = toggled {
-            events.extend(self.toggle_mod(kind, &name, enable));
+            events.extend(self.toggle_mod(kind, &name, enable, manager));
         }
         if reload {
             self.reload_mod_list(kind);
@@ -919,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn properties_save_refuses_while_running_and_writes_when_stopped() {
+    fn properties_save_uses_the_shared_manager() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("server.properties"),
@@ -930,17 +965,19 @@ mod tests {
         assert_eq!(p.props.as_ref().unwrap().len(), 2);
         p.props.as_mut().unwrap()[0].1 = "false".into();
 
+        let manager = ServerManager::new(std::sync::mpsc::channel().0);
+        manager.load(vec![p.spec.clone()]);
         p.running = true;
         assert!(
-            matches!(p.save_properties(), PanelEvent::Message { ref title, .. } if title == "Server running")
+            matches!(p.save_properties(&manager), PanelEvent::Message { ref title, .. } if title == "Saved")
         );
         assert!(fs::read_to_string(dir.path().join("server.properties"))
             .unwrap()
-            .contains("pvp=true"));
+            .contains("pvp=false"));
 
         p.running = false;
         assert!(
-            matches!(p.save_properties(), PanelEvent::Message { ref title, .. } if title == "Saved")
+            matches!(p.save_properties(&manager), PanelEvent::Message { ref title, .. } if title == "Saved")
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("server.properties")).unwrap(),
@@ -949,18 +986,20 @@ mod tests {
     }
 
     #[test]
-    fn mods_toggle_renames_files_only_while_stopped_and_the_list_tracks_disk() {
+    fn mods_toggle_uses_the_shared_manager_and_tracks_disk() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("mods")).unwrap();
         fs::write(dir.path().join("mods/a.jar"), "x").unwrap();
         let mut p = panel_in(dir.path());
 
+        let manager = ServerManager::new(std::sync::mpsc::channel().0);
+        manager.load(vec![p.spec.clone()]);
         p.running = true;
-        assert!(p.toggle_mod("mods", "a.jar", false).is_some());
-        assert!(dir.path().join("mods/a.jar").is_file());
+        assert!(p.toggle_mod("mods", "a.jar", false, &manager).is_none());
+        assert!(dir.path().join("mods/a.jar.disabled").is_file());
 
         p.running = false;
-        assert!(p.toggle_mod("mods", "a.jar", false).is_none());
+        assert!(p.toggle_mod("mods", "a.jar", false, &manager).is_none());
         assert!(dir.path().join("mods/a.jar.disabled").is_file());
         assert!(!p.mods.as_ref().unwrap()[0].enabled);
     }

@@ -674,7 +674,7 @@ impl App {
             Action::PropsSave => {
                 let index = self.active.checked_sub(1);
                 if let Some(pane) = index.and_then(|i| self.panes.get_mut(i)) {
-                    pane.save_properties(&mut self.toasts);
+                    pane.save_properties(self.manager.as_ref(), &mut self.toasts);
                 }
             }
             Action::PropsCell { row, col } => {
@@ -705,7 +705,7 @@ impl App {
                     if let Some(list) = list {
                         list.cursor = index;
                     }
-                    pane.toggle_mod(section, index, &mut self.toasts);
+                    pane.toggle_mod(section, index, self.manager.as_ref(), &mut self.toasts);
                 }
             }
             Action::PlayitStart => self.playit_action("playit_start"),
