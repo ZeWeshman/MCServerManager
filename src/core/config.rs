@@ -309,6 +309,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_conpty_is_disabled_when_omitted_from_config() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "base_dir": ".",
+                "servers": [
+                    {"name": "TEST", "command": ["java", "-jar", "server.jar"], "cwd": "server"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert!(!cfg.windows.use_conpty);
+        let specs = servers_from_config(&cfg);
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].use_conpty);
+    }
+
+    #[test]
     fn windows_conpty_setting_is_propagated_to_server_specs() {
         let cfg: Config = serde_json::from_str(
             r#"{
