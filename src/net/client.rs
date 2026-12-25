@@ -1082,10 +1082,14 @@ mod tests {
 
     fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
         loop {
-            match socket.read().expect("read websocket frame") {
-                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
-                Message::Ping(data) => socket.send(Message::Pong(data)).unwrap(),
-                _ => {}
+            match socket.read() {
+                Ok(Message::Text(text)) => return serde_json::from_str(text.as_str()).unwrap(),
+                Ok(Message::Ping(data)) => socket.send(Message::Pong(data)).unwrap(),
+                Ok(_) => {}
+                Err(WsError::Io(error)) if is_timeout(&error) => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("read websocket frame: {error}"),
             }
         }
     }
@@ -1172,7 +1176,7 @@ mod tests {
                 disconnected_tx.send(()).unwrap();
 
                 // Simulate the daemon being down briefly before it binds again.
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_secs(1));
                 let listener = TcpListener::bind(address).unwrap();
                 let (stream, _) = listener.accept().unwrap();
                 stream
