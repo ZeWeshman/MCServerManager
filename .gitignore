@@ -12,3 +12,6 @@ rustc-ice-*.txt
 /server_manager_gui_config.json
 *.log
 .DS_Store
+
+# Local push tooling
+.push-manifest
