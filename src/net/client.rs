@@ -96,19 +96,25 @@ impl NetworkClient {
         let executable = sibling
             .filter(|path| path.is_file())
             .unwrap_or_else(|| Path::new("mcmanager-net").to_path_buf());
-        let mut child = ProcessCommand::new(&executable)
+        let mut command = ProcessCommand::new(&executable);
+        command
             .arg("--config")
             .arg(config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                format!(
-                    "could not start backend '{}': {error}",
-                    executable.display()
-                )
-            })?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // A GUI launch should not flash a separate console for the daemon.
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "could not start backend '{}': {error}",
+                executable.display()
+            )
+        })?;
 
         let mut last_error = String::new();
         for _ in 0..100 {
