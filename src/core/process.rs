@@ -779,6 +779,22 @@ fn spawn_conpty_server(
     args: &[String],
 ) -> io::Result<(Arc<Run>, Box<dyn Read + Send>)> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    };
+
+    // portable-pty 0.9 loads an optional `conpty.dll` by bare filename
+    // before falling back to the system implementation in kernel32.dll.
+    // Windows' default DLL search order includes PATH, so an unrelated
+    // third-party conpty.dll there can be loaded and break child startup
+    // (for example with STATUS_DLL_INIT_FAILED / 0xC0000142). Keep app-local
+    // ConPTY deployments supported, but exclude PATH from DLL lookup.
+    // ConPTY itself requires Windows 10 1809+, where this API is available.
+    let dll_search_configured =
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+    if dll_search_configured == 0 {
+        return Err(io::Error::last_os_error());
+    }
 
     let pty_system = native_pty_system();
     let pair = pty_system
