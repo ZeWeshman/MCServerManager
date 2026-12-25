@@ -19,13 +19,46 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
+use serde_json::{json, Value};
+
+use crate::net::client::{NetworkClient, RemoteServerManager};
 use rustyline::{Context, Editor, ExternalPrinter, Helper};
 
 use crate::core::{
     find_latest_crash_report, list_mod_entries, notify, read_properties, render_sparkline,
     servers_from_config, toggle_mod_entry, write_properties, CompanionClient, CompletionBroker,
-    Config, CoreEvent, PlayitManager, ServerManager, ServerSpec, TickHistory, STOP_ALL_TIMEOUT,
+    Config, CoreEvent, ModEntry, PlayitManager, ServerControl, ServerManager, ServerSpec,
+    TickHistory, STOP_ALL_TIMEOUT,
 };
+
+fn properties_from_value(value: Value) -> Vec<(String, String)> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let pair = item.as_array()?;
+            Some((
+                pair.first()?.as_str()?.to_string(),
+                pair.get(1)?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn mod_entries_from_value(value: Value) -> Vec<ModEntry> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some(ModEntry {
+                name: item.get("name")?.as_str()?.to_string(),
+                enabled: item.get("enabled")?.as_bool()?,
+            })
+        })
+        .collect()
+}
 
 const COLOR_INFO: &str = "\x1b[33m";
 const COLOR_PLAYIT: &str = "\x1b[0;33m";
@@ -167,10 +200,11 @@ struct CompanionState {
     tps: Option<f64>,
     players: Option<(Vec<String>, i64, i64)>,
     history: TickHistory,
+    connected: bool,
 }
 
 pub struct CliApp {
-    pub manager: ServerManager,
+    pub manager: Arc<dyn ServerControl>,
     pub playit: PlayitManager,
     pub out: Output,
     colors: HashMap<String, String>,
@@ -179,6 +213,7 @@ pub struct CliApp {
     companions: HashMap<String, CompanionClient>,
     state: Mutex<HashMap<String, CompanionState>>,
     broker: CompletionBroker,
+    remote_client: Option<Arc<NetworkClient>>,
     shutting_down: AtomicBool,
 }
 
@@ -188,34 +223,62 @@ impl CliApp {
     /// [`handle_event`](Self::handle_event) directly instead).
     pub fn new(cfg: &Config, out: Output) -> (Arc<Self>, Receiver<CoreEvent>) {
         let (tx, rx) = channel();
+        let local = Arc::new(ServerManager::new(tx.clone()));
         let specs = servers_from_config(cfg);
-        let manager = ServerManager::new(tx.clone());
-        manager.load(specs.clone());
+        local.load(specs);
+        let manager: Arc<dyn ServerControl> = local;
+        Self::build(cfg, out, manager, tx, rx, None)
+    }
 
+    /// Build a CLI frontend connected to the shared backend.
+    pub fn new_remote_client(
+        client: Arc<NetworkClient>,
+        out: Output,
+    ) -> Result<(Arc<Self>, Receiver<CoreEvent>), String> {
+        let value = client.request("get_config", json!({}), Duration::from_secs(5))?;
+        let cfg: Config = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let (tx, rx) = channel();
+        let remote = RemoteServerManager::new(client.clone(), cfg.clone(), tx.clone());
+        let manager: Arc<dyn ServerControl> = remote;
+        Ok(Self::build(&cfg, out, manager, tx, rx, Some(client)))
+    }
+
+    fn build(
+        cfg: &Config,
+        out: Output,
+        manager: Arc<dyn ServerControl>,
+        tx: std::sync::mpsc::Sender<CoreEvent>,
+        rx: Receiver<CoreEvent>,
+        remote_client: Option<Arc<NetworkClient>>,
+    ) -> (Arc<Self>, Receiver<CoreEvent>) {
+        let specs = servers_from_config(cfg);
         let colors = cfg
             .servers
             .iter()
-            .map(|e| {
+            .map(|entry| {
                 (
-                    e.name.clone(),
-                    hex_to_ansi_fg(e.color.as_deref().unwrap_or("")),
+                    entry.name.clone(),
+                    hex_to_ansi_fg(entry.color.as_deref().unwrap_or("")),
                 )
             })
             .collect();
         let (by_fullname, by_shortcut) = build_shortcuts(&specs, &out);
-
         let mut companions = HashMap::new();
-        for spec in &specs {
-            let client =
-                CompanionClient::new(&spec.name, std::path::PathBuf::from(&spec.cwd), tx.clone());
-            client.start();
-            companions.insert(spec.name.clone(), client);
+        if remote_client.is_none() {
+            for spec in &specs {
+                let client = CompanionClient::new(
+                    &spec.name,
+                    std::path::PathBuf::from(&spec.cwd),
+                    tx.clone(),
+                );
+                client.start();
+                companions.insert(spec.name.clone(), client);
+            }
         }
         let state = specs
             .iter()
-            .map(|s| (s.name.clone(), CompanionState::default()))
+            .map(|spec| (spec.name.clone(), CompanionState::default()))
             .collect();
-
         let app = Arc::new(Self {
             manager,
             playit: PlayitManager::new(tx),
@@ -226,6 +289,7 @@ impl CliApp {
             companions,
             state: Mutex::new(state),
             broker: CompletionBroker::new(),
+            remote_client,
             shutting_down: AtomicBool::new(false),
         });
         (app, rx)
@@ -264,6 +328,11 @@ impl CliApp {
             CoreEvent::PlayitLog(line) => self
                 .out
                 .say(format!("{COLOR_PLAYIT}[PLAYIT]{COLOR_RESET} {line}")),
+            CoreEvent::CompanionConnected { server } => {
+                if let Some(state) = crate::core::util::lock(&self.state).get_mut(&server) {
+                    state.connected = true;
+                }
+            }
             CoreEvent::CompanionDisconnected { server } => {
                 if let Some(state) = crate::core::util::lock(&self.state).get_mut(&server) {
                     *state = CompanionState::default();
@@ -292,10 +361,17 @@ impl CliApp {
                 ..
             } => self.broker.resolve(request_id, suggestions),
             // The prompt reads pending exit codes live; nothing to push for these.
-            CoreEvent::Status { .. }
-            | CoreEvent::CompanionConnected { .. }
-            | CoreEvent::Resources { .. }
-            | CoreEvent::ConfigChanged => {}
+            CoreEvent::Status { .. } | CoreEvent::Resources { .. } => {}
+            CoreEvent::ConfigChanged => {
+                let names: std::collections::HashSet<String> =
+                    self.manager.names().into_iter().collect();
+                crate::core::util::lock(&self.state).retain(|name, _| names.contains(name));
+                for name in names {
+                    crate::core::util::lock(&self.state)
+                        .entry(name)
+                        .or_default();
+                }
+            }
         }
     }
 
@@ -305,9 +381,25 @@ impl CliApp {
             info_tag()
         ));
         if let (Some(spec), Some(info)) = (self.manager.spec(name), self.manager.info(name)) {
-            if let Some(report) =
+            let report = if let Some(client) = &self.remote_client {
+                client
+                    .request(
+                        "get_crash_report",
+                        json!({"server": name}),
+                        Duration::from_secs(4),
+                    )
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .map(std::path::PathBuf::from)
+            } else {
                 find_latest_crash_report(std::path::Path::new(&spec.cwd), info.started_at)
-            {
+            };
+            if let Some(report) = report {
                 self.out
                     .say(format!("{} Crash report: {}", info_tag(), report.display()));
             }
@@ -397,13 +489,20 @@ impl CliApp {
         // only if it wasn't reserved or ambiguous.
         if let Some((token, rest)) = cmd.split_once(' ') {
             let token = token.to_lowercase();
-            if let Some(server) = self
+            let server = self
                 .by_fullname
                 .get(&token)
                 .or_else(|| self.by_shortcut.get(&token))
-            {
+                .cloned()
+                .or_else(|| {
+                    self.manager
+                        .names()
+                        .into_iter()
+                        .find(|name| name.to_lowercase() == token)
+                });
+            if let Some(server) = server {
                 return Cmd::Send {
-                    server: server.clone(),
+                    server,
                     text: rest.trim().to_string(),
                 };
             }
@@ -450,7 +549,15 @@ impl CliApp {
     pub fn execute(&self, cmd: Cmd) -> Option<i32> {
         match cmd {
             Cmd::StopAll => {
-                self.manager.stop_all(STOP_ALL_TIMEOUT);
+                if let Some(client) = &self.remote_client {
+                    let _ = client.request(
+                        "stop_all",
+                        json!({"timeout": STOP_ALL_TIMEOUT.as_secs_f64()}),
+                        STOP_ALL_TIMEOUT + Duration::from_secs(5),
+                    );
+                } else {
+                    self.manager.stop_all(STOP_ALL_TIMEOUT);
+                }
                 return Some(0);
             }
             Cmd::Start(name) => self.start_stop("start", &name, |m, n| m.start(n), |p| p.start()),
@@ -484,7 +591,7 @@ impl CliApp {
         &self,
         verb: &str,
         name: &str,
-        server_call: impl FnOnce(&ServerManager, &str) + Send + 'static,
+        server_call: impl FnOnce(&dyn ServerControl, &str) + Send + 'static,
         playit_call: impl FnOnce(&PlayitManager),
     ) {
         if name.is_empty() {
@@ -493,7 +600,21 @@ impl CliApp {
         }
         let name = name.to_uppercase();
         if name == "PLAYIT" {
-            playit_call(&self.playit);
+            if let Some(client) = &self.remote_client {
+                let method = match verb {
+                    "start" => "playit_start",
+                    "stop" | "kill" => "playit_stop",
+                    "r" => "playit_restart",
+                    _ => return,
+                };
+                if let Ok(response) = client.request_async(method, json!({})) {
+                    thread::spawn(move || {
+                        let _ = response.recv_timeout(Duration::from_secs(10));
+                    });
+                }
+            } else {
+                playit_call(&self.playit);
+            }
             return;
         }
         if !self.manager.names().contains(&name) {
@@ -501,10 +622,31 @@ impl CliApp {
             return;
         }
         let manager = self.manager.clone();
-        thread::spawn(move || server_call(&manager, &name));
+        thread::spawn(move || server_call(manager.as_ref(), &name));
     }
 
     fn playit_command(&self, action: &str) {
+        if let Some(client) = &self.remote_client {
+            let method = match action {
+                "start" => "playit_start",
+                "stop" => "playit_stop",
+                "status" => "playit_status",
+                "restart" => "playit_restart",
+                "attach" => "playit_attach",
+                "detach" => "playit_detach",
+                "open" => "playit_open",
+                other => {
+                    self.say(format!("Unknown playit action: {other:?}"));
+                    return;
+                }
+            };
+            if let Ok(response) = client.request_async(method, json!({})) {
+                thread::spawn(move || {
+                    let _ = response.recv_timeout(Duration::from_secs(10));
+                });
+            }
+            return;
+        }
         match action {
             "start" => self.playit.start(),
             "stop" => self.playit.stop(),
@@ -528,14 +670,39 @@ impl CliApp {
             self.say(format!("Unknown server: {name:?}"));
             return;
         };
-        if !spec.has_server_properties() {
+        let has_properties = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "get_server",
+                    json!({"server": name}),
+                    Duration::from_secs(3),
+                )
+                .ok()
+                .and_then(|value| value.get("has_properties").and_then(Value::as_bool))
+                .unwrap_or(false)
+        } else {
+            spec.has_server_properties()
+        };
+        if !has_properties {
             self.say(format!("{name} has no server.properties file"));
             return;
         }
         let path = std::path::Path::new(&spec.cwd).join("server.properties");
+        let properties = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "get_properties",
+                    json!({"server": name}),
+                    Duration::from_secs(4),
+                )
+                .ok()
+                .map(properties_from_value)
+                .unwrap_or_default()
+        } else {
+            read_properties(&path)
+        };
 
         let Some(rest) = rest else {
-            let properties = read_properties(&path);
             if properties.is_empty() {
                 self.say(format!("{name} has no properties"));
             }
@@ -546,7 +713,7 @@ impl CliApp {
         };
         let (key, value) = split_first_word(rest);
         let Some(value) = value else {
-            match read_properties(&path).into_iter().find(|(k, _)| k == key) {
+            match properties.into_iter().find(|(k, _)| k == key) {
                 Some((_, current)) => self.say(format!("{name} {key}={current}")),
                 None => self.say(format!("{name} {key} is not set")),
             }
@@ -558,7 +725,20 @@ impl CliApp {
             ));
             return;
         }
-        match write_properties(&path, &[(key.to_string(), value.to_string())]) {
+        let update = vec![(key.to_string(), value.to_string())];
+        let result = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "save_properties",
+                    json!({"server": name, "properties": update}),
+                    Duration::from_secs(5),
+                )
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            write_properties(&path, &update)
+        };
+        match result {
             Ok(()) => self.say(format!("{name} set {key}={value}")),
             Err(err) => self.say(format!("{name}: couldn't write server.properties: {err}")),
         }
@@ -576,7 +756,22 @@ impl CliApp {
             self.say(format!("Unknown server: {name:?}"));
             return;
         };
-        let has = if kind == "mods" {
+        let has = if let Some(client) = &self.remote_client {
+            let field = if kind == "mods" {
+                "has_mods"
+            } else {
+                "has_plugins"
+            };
+            client
+                .request(
+                    "get_server",
+                    json!({"server": name}),
+                    Duration::from_secs(3),
+                )
+                .ok()
+                .and_then(|value| value.get(field).and_then(Value::as_bool))
+                .unwrap_or(false)
+        } else if kind == "mods" {
             spec.has_mods()
         } else {
             spec.has_plugins()
@@ -587,9 +782,21 @@ impl CliApp {
         }
         let cwd = std::path::Path::new(&spec.cwd);
         let state = |enabled: bool| if enabled { "enabled" } else { "disabled" };
+        let entries = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "list_mods",
+                    json!({"server": name, "kind": kind}),
+                    Duration::from_secs(4),
+                )
+                .ok()
+                .map(mod_entries_from_value)
+                .unwrap_or_default()
+        } else {
+            list_mod_entries(cwd, kind)
+        };
 
         let Some(rest) = rest else {
-            let entries = list_mod_entries(cwd, kind);
             if entries.is_empty() {
                 self.say(format!("{name} has no {kind}"));
             }
@@ -604,12 +811,8 @@ impl CliApp {
         } else {
             format!("{mod_word}.jar")
         };
-
         let Some(action) = action else {
-            match list_mod_entries(cwd, kind)
-                .into_iter()
-                .find(|e| e.name == mod_name)
-            {
+            match entries.into_iter().find(|entry| entry.name == mod_name) {
                 Some(entry) => self.say(format!("{name} {mod_name} [{}]", state(entry.enabled))),
                 None => self.say(format!("{name} has no {kind} entry named {mod_name:?}")),
             }
@@ -625,7 +828,19 @@ impl CliApp {
             return;
         }
         let enable = action == "on";
-        match toggle_mod_entry(cwd, kind, &mod_name, enable) {
+        let result = if let Some(client) = &self.remote_client {
+            client
+                .request(
+                    "toggle_mod",
+                    json!({"server": name, "kind": kind, "mod": mod_name, "enabled": enable}),
+                    Duration::from_secs(5),
+                )
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        } else {
+            toggle_mod_entry(cwd, kind, &mod_name, enable)
+        };
+        match result {
             Ok(()) => self.say(format!("{name} {mod_name} {}", state(enable))),
             Err(err) => self.say(format!("{name}: couldn't toggle {mod_name}: {err}")),
         }
@@ -641,8 +856,14 @@ impl CliApp {
             self.say(format!("Unknown server: {name:?}"));
             return;
         }
-        let connected = self.companions.get(&name).is_some_and(|c| c.connected());
         let state = crate::core::util::lock(&self.state);
+        let connected = if self.remote_client.is_some() {
+            state.get(&name).is_some_and(|state| state.connected)
+        } else {
+            self.companions
+                .get(&name)
+                .is_some_and(|client| client.connected())
+        };
         let Some(state) = state
             .get(&name)
             .filter(|s| connected && (s.mspt.is_some() || s.players.is_some()))
@@ -702,12 +923,34 @@ impl CliApp {
             .get(&token_lower)
             .or_else(|| self.by_shortcut.get(&token_lower));
         if let Some(server) = server {
-            let Some(client) = self.companions.get(server).filter(|c| c.connected()) else {
-                return (start, vec![]);
-            };
             if rest.is_empty() {
                 return (start, vec![]);
             }
+            if let Some(remote) = &self.remote_client {
+                let suggestions = remote
+                    .request(
+                        "complete",
+                        json!({"server": server, "text": rest}),
+                        Duration::from_millis(600),
+                    )
+                    .ok()
+                    .and_then(|value| value.as_array().cloned())
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return (start, suggestions);
+            }
+            let Some(client) = self
+                .companions
+                .get(server)
+                .filter(|client| client.connected())
+            else {
+                return (start, vec![]);
+            };
             return (
                 start,
                 self.broker
@@ -771,7 +1014,11 @@ impl CliApp {
                     // graceful shutdown here so a second Ctrl+C can force-kill.
                     self.shutting_down.store(true, Ordering::SeqCst);
                     self.out.use_stdout();
-                    self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    if self.remote_client.is_none() {
+                        self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    } else if let Some(client) = &self.remote_client {
+                        client.close();
+                    }
                     break 1;
                 }
                 Err(ReadlineError::Eof) if interactive => println!(),
@@ -779,19 +1026,31 @@ impl CliApp {
                 // nobody left to type `stop`, so do the orderly thing.
                 Err(ReadlineError::Eof) => {
                     self.out.use_stdout();
-                    self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    if self.remote_client.is_none() {
+                        self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    } else if let Some(client) = &self.remote_client {
+                        client.close();
+                    }
                     break 0;
                 }
                 Err(err) => {
                     self.out.use_stdout();
                     eprintln!("[INFO] input error: {err}");
-                    self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    if self.remote_client.is_none() {
+                        self.manager.stop_all(STOP_ALL_TIMEOUT);
+                    } else if let Some(client) = &self.remote_client {
+                        client.close();
+                    }
                     break 1;
                 }
             }
         };
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.out.use_stdout();
         self.stop_companions();
+        if let Some(client) = &self.remote_client {
+            client.close();
+        }
         code
     }
 }
@@ -802,8 +1061,9 @@ type SavedTerminal = Option<Termios>;
 #[cfg(not(unix))]
 type SavedTerminal = ();
 
-/// Ctrl+C (and, on Unix, SIGTERM/SIGHUP) stops managed servers gracefully.
-/// A second Ctrl+C while shutdown is in progress force-kills remaining children.
+/// Ctrl+C (and, on Unix, SIGTERM/SIGHUP) gracefully stops a standalone
+/// backend. A second Ctrl+C force-kills remaining children. Shared frontends
+/// only disconnect; the daemon continues owning the servers.
 fn install_signal_watcher(app: Arc<CliApp>, saved: SavedTerminal) {
     let flag = Arc::new(AtomicBool::new(false));
     let int_flag = Arc::new(AtomicBool::new(false));
@@ -833,14 +1093,23 @@ fn install_signal_watcher(app: Arc<CliApp>, saved: SavedTerminal) {
             thread::sleep(Duration::from_millis(100));
             let graceful = flag.swap(false, Ordering::SeqCst);
             let interrupt = int_flag.swap(false, Ordering::SeqCst);
+            if app.shutting_down.load(Ordering::SeqCst) && !graceful && !interrupt {
+                break;
+            }
             if app.shutting_down.load(Ordering::SeqCst) && (interrupt || graceful) {
-                app.manager.force_kill_all();
+                if app.remote_client.is_none() {
+                    app.manager.force_kill_all();
+                }
                 restore_and_exit(&saved, 1);
             }
             if graceful || interrupt {
                 app.shutting_down.store(true, Ordering::SeqCst);
                 app.out.use_stdout();
-                app.manager.stop_all(STOP_ALL_TIMEOUT);
+                if app.remote_client.is_none() {
+                    app.manager.stop_all(STOP_ALL_TIMEOUT);
+                } else if let Some(client) = &app.remote_client {
+                    client.close();
+                }
                 restore_and_exit(&saved, 0);
             }
         });

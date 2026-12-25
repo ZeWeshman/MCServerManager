@@ -422,6 +422,7 @@ fn companion_completion_round_trips_through_the_broker() {
 // ------------------------------------------------------- the real binary
 fn spawn_cli(cfg_path: &std::path::Path) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_mcmanager-cli"))
+        .arg("--local")
         .arg("--config")
         .arg(cfg_path)
         .stdin(Stdio::piped())

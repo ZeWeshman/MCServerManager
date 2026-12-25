@@ -56,6 +56,14 @@ impl NetworkClient {
             "::" => "::1",
             value => value,
         };
+        if !matches!(host, "127.0.0.1" | "localhost" | "::1")
+            && config.network.token.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(
+                "refusing to auto-start a non-loopback backend without an authentication token"
+                    .into(),
+            );
+        }
         let authority = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {

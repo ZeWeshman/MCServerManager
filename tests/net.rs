@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mcmanager::cli::{CliApp, Output};
 use mcmanager::core::ServerControl;
 use mcmanager::core::{servers_from_config, Config, CoreEvent, ServerEntry};
 #[cfg(feature = "gui")]
@@ -284,6 +285,48 @@ fn existing_tui_can_attach_to_the_shared_backend() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && app.manager.info("ALPHA").is_some_and(|info| info.running) {
         app.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    frontend.manager.force_kill_all();
+    frontend.shutdown();
+}
+
+#[test]
+fn existing_cli_can_attach_to_the_shared_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    for name in ["ALPHA", "BETA"] {
+        let server_dir = dir.path().join(name);
+        fs::create_dir_all(&server_dir).unwrap();
+        let script = server_dir.join("run.sh");
+        fs::write(&script, SERVER_SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.servers
+            .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+    }
+    let config_path = dir.path().join("config.json");
+    let (frontend, rx) =
+        NetworkFrontend::new_with_config(&cfg, config_path.clone(), "127.0.0.1", None);
+    let port = frontend.serve(0, rx).unwrap().port();
+    cfg.network.port = port;
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let client = NetworkClient::connect_or_start(&config_path, &cfg).unwrap();
+    let (app, _events) = CliApp::new_remote_client(client, Output::capture()).unwrap();
+    assert_eq!(app.manager.names(), vec!["ALPHA", "BETA"]);
+
+    app.manager.start("ALPHA");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !app.manager.info("ALPHA").is_some_and(|info| info.ready) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.manager.info("ALPHA").unwrap().ready);
+    app.manager.stop("ALPHA", Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.manager.info("ALPHA").is_some_and(|info| info.running) {
         std::thread::sleep(Duration::from_millis(20));
     }
     frontend.manager.force_kill_all();
