@@ -31,7 +31,6 @@ The GUI, TUI and CLI use a shared `mcmanager-net` backend daemon. The first inst
 Prebuilt packages are produced by GitHub Actions for tagged releases. Check the [Releases page](https://github.com/ZeWeshman/MCServerManager/releases) for available downloads:
 
 - Linux x86-64: `.tar.gz`
-- macOS Apple Silicon: `.tar.gz`
 - Windows x86-64: `.zip` (GUI application)
 
 Extract the package and launch the frontend you want to use. The GUI package is the simplest option for desktop use. A release download may not be available until the project publishes its first tagged release.
@@ -134,7 +133,7 @@ The default listener is loopback-only (`127.0.0.1`). To allow other machines to 
 
 ## Platform notes
 
-- **Linux and macOS:** terminal and GUI frontends are supported by the build configuration. The GUI uses the system's desktop/windowing libraries.
+- **Linux:** terminal and GUI frontends are supported by the build configuration. The GUI uses the system's desktop/windowing libraries.
 - **Windows:** the GUI is included in the automated Windows package. Terminal frontends are also built and tested by CI, but their runtime behaviour should be verified in the target console environment.
 - **Windows process consoles:** servers use pipes by default. ConPTY is an optional setting (`windows.use_conpty: true`) and is disabled by default; its runtime behaviour is still experimental and may fall back to pipes if startup fails.
 
