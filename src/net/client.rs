@@ -20,6 +20,7 @@ use crate::core::{
 };
 
 use serde_json::{json, Value};
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Error as WsError, Message, WebSocket};
 
@@ -122,18 +123,30 @@ impl NetworkClient {
                 Ok(client) => return Ok(Arc::new(client)),
                 Err(error) => last_error = error,
             }
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                // Another frontend may have won the startup race and bound
-                // the port just before this child exited with EADDRINUSE.
-                if let Ok(client) = Self::connect(&url, config.network.token.as_deref()) {
-                    return Ok(Arc::new(client));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Another frontend may have won the startup race and bound
+                    // the port just before this child exited with EADDRINUSE.
+                    if let Ok(client) = Self::connect(&url, config.network.token.as_deref()) {
+                        return Ok(Arc::new(client));
+                    }
+                    return Err(format!(
+                        "backend process exited with {status}; last connection error: {last_error}"
+                    ));
                 }
-                return Err(format!(
-                    "backend process exited with {status}; last connection error: {last_error}"
-                ));
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("could not check backend startup: {error}"));
+                }
             }
             thread::sleep(Duration::from_millis(100));
         }
+        // Do not leave an unreachable daemon orphaned if it never binds its
+        // configured endpoint (for example, because startup is wedged).
+        let _ = child.kill();
+        let _ = child.wait();
         Err(format!(
             "backend did not become available at {url}: {last_error}"
         ))
@@ -143,39 +156,26 @@ impl NetworkClient {
     /// token, it is sent as the first application frame before the I/O worker
     /// starts. This method performs the initial connection handshake.
     pub fn connect(url: &str, token: Option<&str>) -> Result<Self, String> {
-        let (mut socket, _) = connect(url).map_err(|error| error.to_string())?;
-        match socket.get_mut() {
-            MaybeTlsStream::Plain(stream) => {
-                stream
-                    .set_read_timeout(Some(IO_TICK))
-                    .map_err(|error| error.to_string())?;
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .map_err(|error| error.to_string())?;
-                stream
-                    .set_nodelay(true)
-                    .map_err(|error| error.to_string())?;
-            }
-            #[allow(unreachable_patterns)]
-            _ => {}
-        }
-
-        if let Some(token) = token {
-            socket
-                .send(Message::text(
-                    json!({"type": "auth", "token": token}).to_string(),
-                ))
-                .map_err(|error| error.to_string())?;
-            socket.flush().map_err(|error| error.to_string())?;
-        }
+        let socket = connect_socket(url, token)?;
 
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(true));
         let worker_connected = connected.clone();
+        let reconnect_url = url.to_string();
+        let reconnect_token = token.map(str::to_string);
         thread::Builder::new()
             .name("net-client-io".into())
-            .spawn(move || run_io(socket, command_rx, event_tx, worker_connected))
+            .spawn(move || {
+                run_io(
+                    socket,
+                    reconnect_url,
+                    reconnect_token,
+                    command_rx,
+                    event_tx,
+                    worker_connected,
+                )
+            })
             .map_err(|error| error.to_string())?;
 
         Ok(Self {
@@ -316,136 +316,279 @@ impl Drop for NetworkClient {
     }
 }
 
+fn connect_socket(
+    url: &str,
+    token: Option<&str>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let (mut socket, _) = connect(url).map_err(|error| error.to_string())?;
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => {
+            stream
+                .set_read_timeout(Some(IO_TICK))
+                .map_err(|error| error.to_string())?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .map_err(|error| error.to_string())?;
+            stream
+                .set_nodelay(true)
+                .map_err(|error| error.to_string())?;
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+    if let Some(token) = token {
+        socket
+            .send(Message::text(
+                json!({"type": "auth", "token": token}).to_string(),
+            ))
+            .map_err(|error| error.to_string())?;
+        socket.flush().map_err(|error| error.to_string())?;
+    }
+    Ok(socket)
+}
+
+/// Keep the frontend connection alive across backend restarts. Pending
+/// requests from a lost session fail explicitly; subscriptions are replayed
+/// on the next session so pushed state resumes without restarting the UI.
 fn run_io(
-    mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    initial_socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    url: String,
+    token: Option<String>,
     commands: Receiver<Command>,
     events: Sender<Value>,
     connected: Arc<AtomicBool>,
 ) {
-    let mut pending: HashMap<String, Sender<Result<Value, String>>> = HashMap::new();
-    let mut close = false;
+    let mut socket = Some(initial_socket);
+    let mut subscriptions = std::collections::HashSet::<String>::new();
+    let mut reconnect_id = 0u64;
 
-    while !close {
-        loop {
-            match commands.try_recv() {
-                Ok(Command::Request {
-                    id,
-                    method,
-                    params,
-                    response,
-                }) => {
-                    let message = json!({
-                        "type": "request", "id": id, "method": method, "params": params
-                    });
-                    match socket.send(Message::text(message.to_string())) {
-                        Ok(()) => {
-                            pending.insert(id, response);
-                        }
-                        Err(error) => {
-                            let _ = response.send(Err(error.to_string()));
-                            close = true;
-                            break;
+    loop {
+        let active_socket = if let Some(socket) = socket.take() {
+            socket
+        } else {
+            connected.store(false, Ordering::SeqCst);
+            loop {
+                match commands.recv_timeout(Duration::from_millis(500)) {
+                    Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
+                        connected.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    Ok(command) => {
+                        // Preserve subscription changes made during the
+                        // reconnect window; requests are rejected while offline.
+                        match command {
+                            Command::Subscribe {
+                                id,
+                                servers,
+                                response,
+                            } => {
+                                for server in &servers {
+                                    subscriptions.insert(server.clone());
+                                }
+                                let _ =
+                                    response.send(Err("network connection is reconnecting".into()));
+                                let _ = id;
+                            }
+                            Command::Unsubscribe {
+                                id,
+                                servers,
+                                response,
+                            } => {
+                                for server in &servers {
+                                    subscriptions.remove(server);
+                                }
+                                let _ =
+                                    response.send(Err("network connection is reconnecting".into()));
+                                let _ = id;
+                            }
+                            Command::CancelPending(_) => {}
+                            Command::Request { response, .. } => {
+                                let _ =
+                                    response.send(Err("network connection is reconnecting".into()));
+                            }
+                            Command::Close => unreachable!(),
                         }
                     }
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
-                Ok(Command::Subscribe {
-                    id,
-                    servers,
-                    response,
-                }) => {
-                    let message = json!({"type": "subscribe", "id": id, "servers": servers});
-                    match socket.send(Message::text(message.to_string())) {
-                        Ok(()) => {
-                            pending.insert(id, response);
-                        }
-                        Err(error) => {
-                            let _ = response.send(Err(error.to_string()));
-                            close = true;
-                            break;
+                match connect_socket(&url, token.as_deref()) {
+                    Ok(socket) => break socket,
+                    Err(_) => continue,
+                }
+            }
+        };
+
+        connected.store(true, Ordering::SeqCst);
+        let mut active_socket = active_socket;
+        if !subscriptions.is_empty() {
+            reconnect_id = reconnect_id.wrapping_add(1);
+            let message = json!({
+                "type": "subscribe",
+                "id": format!("reconnect-{reconnect_id}"),
+                "servers": subscriptions.iter().collect::<Vec<_>>(),
+            });
+            if active_socket
+                .send(Message::text(message.to_string()))
+                .is_err()
+            {
+                socket = None;
+                continue;
+            }
+        }
+
+        let mut pending: HashMap<String, Sender<Result<Value, String>>> = HashMap::new();
+        let mut close = false;
+        let mut disconnected = false;
+        let mut fatal = false;
+        while !close && !disconnected {
+            loop {
+                match commands.try_recv() {
+                    Ok(Command::Request {
+                        id,
+                        method,
+                        params,
+                        response,
+                    }) => {
+                        let message = json!({
+                            "type": "request", "id": id, "method": method, "params": params
+                        });
+                        match active_socket.send(Message::text(message.to_string())) {
+                            Ok(()) => {
+                                pending.insert(id, response);
+                            }
+                            Err(error) => {
+                                let _ = response.send(Err(error.to_string()));
+                                disconnected = true;
+                                break;
+                            }
                         }
                     }
-                }
-                Ok(Command::Unsubscribe {
-                    id,
-                    servers,
-                    response,
-                }) => {
-                    let message = json!({"type": "unsubscribe", "id": id, "servers": servers});
-                    match socket.send(Message::text(message.to_string())) {
-                        Ok(()) => {
-                            pending.insert(id, response);
+                    Ok(Command::Subscribe {
+                        id,
+                        servers,
+                        response,
+                    }) => {
+                        let message = json!({"type": "subscribe", "id": id, "servers": servers});
+                        if let Some(list) = message.get("servers").and_then(Value::as_array) {
+                            for server in list.iter().filter_map(Value::as_str) {
+                                subscriptions.insert(server.to_string());
+                            }
                         }
-                        Err(error) => {
-                            let _ = response.send(Err(error.to_string()));
-                            close = true;
-                            break;
+                        match active_socket.send(Message::text(message.to_string())) {
+                            Ok(()) => {
+                                pending.insert(id, response);
+                            }
+                            Err(error) => {
+                                let _ = response.send(Err(error.to_string()));
+                                disconnected = true;
+                                break;
+                            }
                         }
                     }
+                    Ok(Command::Unsubscribe {
+                        id,
+                        servers,
+                        response,
+                    }) => {
+                        let message = json!({"type": "unsubscribe", "id": id, "servers": servers});
+                        if let Some(list) = message.get("servers").and_then(Value::as_array) {
+                            for server in list.iter().filter_map(Value::as_str) {
+                                subscriptions.remove(server);
+                            }
+                        }
+                        match active_socket.send(Message::text(message.to_string())) {
+                            Ok(()) => {
+                                pending.insert(id, response);
+                            }
+                            Err(error) => {
+                                let _ = response.send(Err(error.to_string()));
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Command::CancelPending(id)) => {
+                        pending.remove(&id);
+                    }
+                    Ok(Command::Close) => {
+                        close = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        close = true;
+                        break;
+                    }
                 }
-                Ok(Command::CancelPending(id)) => {
-                    pending.remove(&id);
+            }
+            if close || disconnected {
+                break;
+            }
+
+            match active_socket.read() {
+                Ok(Message::Text(text)) => {
+                    let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
+                        continue;
+                    };
+                    match message.get("type").and_then(Value::as_str) {
+                        Some("response") => {
+                            let id = message.get("id").map(value_id).unwrap_or_default();
+                            if let Some(response) = pending.remove(&id) {
+                                let result =
+                                    if message.get("ok").and_then(Value::as_bool) == Some(true) {
+                                        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+                                    } else {
+                                        Err(message
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("request failed")
+                                            .to_string())
+                                    };
+                                let _ = response.send(result);
+                            }
+                        }
+                        Some("event") => {
+                            let _ = events.send(message);
+                        }
+                        _ => {}
+                    }
                 }
-                Ok(Command::Close) => {
-                    close = true;
-                    break;
+                Ok(Message::Ping(_)) => {
+                    let _ = active_socket.flush();
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    close = true;
-                    break;
+                Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Library(4001) => {
+                    // Authentication failures cannot be repaired by retrying
+                    // the same credentials forever.
+                    fatal = true;
+                    disconnected = true;
+                }
+                Ok(Message::Close(_)) => {
+                    disconnected = true;
+                }
+                Ok(_) => {}
+                Err(WsError::Io(error)) if is_timeout(&error) => {
+                    let _ = active_socket.flush();
+                }
+                Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
+                    disconnected = true;
+                }
+                Err(_) => {
+                    disconnected = true;
                 }
             }
         }
-        if close {
+
+        for (_, response) in pending.drain() {
+            let _ = response.send(Err("network connection closed".into()));
+        }
+        if close || fatal {
+            let _ = active_socket.close(None);
             break;
         }
-
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
-                    continue;
-                };
-                match message.get("type").and_then(Value::as_str) {
-                    Some("response") => {
-                        let id = message.get("id").map(value_id).unwrap_or_default();
-                        if let Some(response) = pending.remove(&id) {
-                            let result = if message.get("ok").and_then(Value::as_bool) == Some(true)
-                            {
-                                Ok(message.get("result").cloned().unwrap_or(Value::Null))
-                            } else {
-                                Err(message
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("request failed")
-                                    .to_string())
-                            };
-                            let _ = response.send(result);
-                        }
-                    }
-                    Some("event") => {
-                        let _ = events.send(message);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Message::Ping(_)) => {
-                let _ = socket.flush();
-            }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(WsError::Io(error)) if is_timeout(&error) => {
-                let _ = socket.flush();
-            }
-            Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break,
-            Err(_) => break,
-        }
+        let _ = active_socket.close(None);
+        socket = None;
     }
-
     connected.store(false, Ordering::SeqCst);
-    for (_, response) in pending {
-        let _ = response.send(Err("network connection closed".into()));
-    }
-    let _ = socket.close(None);
 }
 
 fn value_id(value: &Value) -> String {
@@ -700,17 +843,41 @@ fn remote_event_loop(
     client: Arc<NetworkClient>,
     events: Sender<CoreEvent>,
 ) {
+    let mut was_connected = client.is_connected();
     loop {
-        if manager.upgrade().is_none() {
+        let Some(manager) = manager.upgrade() else {
             break;
+        };
+        let is_connected = client.is_connected();
+        if is_connected && !was_connected {
+            // State may have changed while this frontend was offline. Refresh
+            // all known servers concurrently after subscriptions are replayed.
+            let specs = manager
+                .specs
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let pending = specs
+                .iter()
+                .filter_map(|spec| {
+                    client
+                        .request_async("get_server", json!({"server": spec.name}))
+                        .ok()
+                        .map(|response| (spec.name.clone(), response))
+                })
+                .collect::<Vec<_>>();
+            for (name, response) in pending {
+                if let Ok(Ok(value)) = response.recv_timeout(Duration::from_secs(3)) {
+                    manager.update_info(&name, &value);
+                }
+                let _ = events.send(CoreEvent::Status { server: name });
+            }
         }
+        was_connected = is_connected;
         let event = match client.recv_event_timeout(Duration::from_millis(100)) {
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) => break,
-        };
-        let Some(manager) = manager.upgrade() else {
-            break;
         };
         let server = event
             .get("server")
@@ -849,5 +1016,153 @@ fn remote_event_loop(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+    use tungstenite::accept;
+
+    fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
+        loop {
+            match socket.read().expect("read websocket frame") {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(data) => socket.send(Message::Pong(data)).unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    fn acknowledge(socket: &mut WebSocket<TcpStream>, message: &Value) {
+        let id = message.get("id").unwrap().clone();
+        socket
+            .send(Message::text(
+                json!({
+                    "type": "response", "id": id, "ok": true, "result": {}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn authentication_rejection_does_not_trigger_reconnect_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            let mut socket = accept(stream).unwrap();
+            let auth = read_json(&mut socket);
+            assert_eq!(auth.get("type").and_then(Value::as_str), Some("auth"));
+            socket
+                .close(Some(tungstenite::protocol::CloseFrame {
+                    code: CloseCode::Library(4001),
+                    reason: "bad auth".into(),
+                }))
+                .unwrap();
+            drop(socket);
+            thread::sleep(Duration::from_millis(700));
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        });
+
+        let client = NetworkClient::connect(&url, Some("wrong-token")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.is_connected() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !client.is_connected(),
+            "rejected auth should close the client"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reconnects_after_backend_restart_and_replays_subscriptions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("ws://{address}");
+        let (reconnected_tx, reconnected_rx) = mpsc::channel();
+        let (disconnected_tx, disconnected_rx) = mpsc::channel();
+        let server =
+            thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut first = accept(stream).unwrap();
+                let initial = read_json(&mut first);
+                assert_eq!(
+                    initial.get("type").and_then(Value::as_str),
+                    Some("subscribe")
+                );
+                assert_eq!(initial.get("servers").unwrap()[0], "ALPHA");
+                acknowledge(&mut first, &initial);
+                first.close(None).unwrap();
+                drop(first);
+                drop(listener);
+                disconnected_tx.send(()).unwrap();
+
+                // Simulate the daemon being down briefly before it binds again.
+                thread::sleep(Duration::from_millis(250));
+                let listener = TcpListener::bind(address).unwrap();
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut second = accept(stream).unwrap();
+                let replay = read_json(&mut second);
+                assert_eq!(
+                    replay.get("type").and_then(Value::as_str),
+                    Some("subscribe")
+                );
+                assert_eq!(replay.get("servers").unwrap()[0], "ALPHA");
+                reconnected_tx.send(()).unwrap();
+                second.send(Message::text(json!({
+                "type": "event", "event": "status", "server": "ALPHA", "status": "running"
+            }).to_string())).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            });
+
+        let client = Arc::new(NetworkClient::connect(&url, None).unwrap());
+        client.subscribe(["ALPHA".to_string()]).unwrap();
+        disconnected_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.is_connected() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !client.is_connected(),
+            "client did not notice the lost backend"
+        );
+        reconnected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.is_connected() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_connected(), "client did not report reconnected");
+        let event = client
+            .recv_event_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.get("server").and_then(Value::as_str), Some("ALPHA"));
+        client.close();
+        server.join().unwrap();
     }
 }
