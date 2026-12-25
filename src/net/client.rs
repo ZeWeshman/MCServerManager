@@ -56,8 +56,10 @@ impl NetworkClient {
             "::" => "::1",
             value => value,
         };
-        if !matches!(host, "127.0.0.1" | "localhost" | "::1")
-            && config.network.token.as_deref().is_none_or(str::is_empty)
+        if !matches!(
+            config.network.host.as_str(),
+            "127.0.0.1" | "localhost" | "::1"
+        ) && config.network.token.as_deref().is_none_or(str::is_empty)
         {
             return Err(
                 "refusing to auto-start a non-loopback backend without an authentication token"
@@ -106,6 +108,11 @@ impl NetworkClient {
                 Err(error) => last_error = error,
             }
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                // Another frontend may have won the startup race and bound
+                // the port just before this child exited with EADDRINUSE.
+                if let Ok(client) = Self::connect(&url, config.network.token.as_deref()) {
+                    return Ok(Arc::new(client));
+                }
                 return Err(format!(
                     "backend process exited with {status}; last connection error: {last_error}"
                 ));

@@ -415,6 +415,19 @@ fn existing_gui_can_attach_to_the_shared_backend() {
 }
 
 #[test]
+fn auto_start_refuses_an_unauthenticated_non_loopback_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.network.host = "0.0.0.0".into();
+    cfg.network.token = None;
+    let error = match NetworkClient::connect_or_start(&dir.path().join("config.json"), &cfg) {
+        Ok(_) => panic!("expected the unauthenticated external listener to be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.contains("without an authentication token"));
+}
+
+#[test]
 fn remote_server_manager_implements_cached_control_and_event_updates() {
     let rig = Rig::new(None);
     let url = format!("ws://127.0.0.1:{}", rig.port);

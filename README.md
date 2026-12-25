@@ -130,7 +130,7 @@ mcmanager-gui --connect ws://127.0.0.1:8765
 mcmanager-cli --connect ws://127.0.0.1:8765
 ```
 
-The default listener is loopback-only (`127.0.0.1`). To allow other machines to connect, set an appropriate LAN-facing `host`, configure a strong random `token`, and restrict access with your firewall. The backend can start, stop, and send commands to server processes, so do not expose an unauthenticated instance to an untrusted network.
+The default listener is loopback-only (`127.0.0.1`). To allow other machines to connect, set an appropriate LAN-facing `host`, configure a strong random `token`, and restrict access with your firewall. The backend can start, stop, and send commands to server processes, so do not expose an unauthenticated instance to an untrusted network. The WebSocket transport currently has no TLS encryption; for remote access, use a trusted LAN or tunnel it through SSH/VPN rather than exposing it directly to the internet.
 
 ## Platform notes
 

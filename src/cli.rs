@@ -989,6 +989,11 @@ impl CliApp {
             Ok(editor) => editor,
             Err(err) => {
                 eprintln!("[INFO] couldn't start the line editor: {err}");
+                self.shutting_down.store(true, Ordering::SeqCst);
+                self.stop_companions();
+                if let Some(client) = &self.remote_client {
+                    client.close();
+                }
                 return 1;
             }
         };
