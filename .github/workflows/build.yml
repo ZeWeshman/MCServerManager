@@ -48,7 +48,7 @@ jobs:
             bins: mcmanager-gui mcmanager-tui mcmanager-cli mcmanager-net
           - os: windows-latest
             label: windows-x86_64
-            bins: mcmanager-gui
+            bins: mcmanager-gui mcmanager-tui mcmanager-cli mcmanager-net
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
