@@ -40,8 +40,17 @@ enum Command {
         params: Value,
         response: Sender<Result<Value, String>>,
     },
-    Subscribe(Vec<String>),
-    Unsubscribe(Vec<String>),
+    Subscribe {
+        id: String,
+        servers: Vec<String>,
+        response: Sender<Result<Value, String>>,
+    },
+    Unsubscribe {
+        id: String,
+        servers: Vec<String>,
+        response: Sender<Result<Value, String>>,
+    },
+    CancelPending(String),
     Close,
 }
 
@@ -215,16 +224,46 @@ impl NetworkClient {
 
     /// Subscribe to pushed events for the listed server names.
     pub fn subscribe(&self, servers: impl IntoIterator<Item = String>) -> Result<(), String> {
-        self.commands
-            .send(Command::Subscribe(servers.into_iter().collect()))
-            .map_err(|_| "network client is disconnected".to_string())
+        self.subscription_request(true, servers.into_iter().collect())
     }
 
     /// Stop receiving pushed events for the listed server names.
     pub fn unsubscribe(&self, servers: impl IntoIterator<Item = String>) -> Result<(), String> {
+        self.subscription_request(false, servers.into_iter().collect())
+    }
+
+    fn subscription_request(&self, subscribe: bool, servers: Vec<String>) -> Result<(), String> {
+        let id = self
+            .request_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
+        let (response_tx, response_rx) = mpsc::channel();
+        let cancel_id = id.clone();
+        let command = if subscribe {
+            Command::Subscribe {
+                id,
+                servers,
+                response: response_tx,
+            }
+        } else {
+            Command::Unsubscribe {
+                id,
+                servers,
+                response: response_tx,
+            }
+        };
         self.commands
-            .send(Command::Unsubscribe(servers.into_iter().collect()))
-            .map_err(|_| "network client is disconnected".to_string())
+            .send(command)
+            .map_err(|_| "network client is disconnected".to_string())?;
+        match response_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = self.commands.send(Command::CancelPending(cancel_id));
+                Err("subscription request timed out".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => Err("network client is disconnected".into()),
+        }
     }
 
     /// Receive the next pushed event, if one is already available.
@@ -303,27 +342,42 @@ fn run_io(
                         }
                     }
                 }
-                Ok(Command::Subscribe(servers)) => {
-                    if socket
-                        .send(Message::text(
-                            json!({"type": "subscribe", "servers": servers}).to_string(),
-                        ))
-                        .is_err()
-                    {
-                        close = true;
-                        break;
+                Ok(Command::Subscribe {
+                    id,
+                    servers,
+                    response,
+                }) => {
+                    let message = json!({"type": "subscribe", "id": id, "servers": servers});
+                    match socket.send(Message::text(message.to_string())) {
+                        Ok(()) => {
+                            pending.insert(id, response);
+                        }
+                        Err(error) => {
+                            let _ = response.send(Err(error.to_string()));
+                            close = true;
+                            break;
+                        }
                     }
                 }
-                Ok(Command::Unsubscribe(servers)) => {
-                    if socket
-                        .send(Message::text(
-                            json!({"type": "unsubscribe", "servers": servers}).to_string(),
-                        ))
-                        .is_err()
-                    {
-                        close = true;
-                        break;
+                Ok(Command::Unsubscribe {
+                    id,
+                    servers,
+                    response,
+                }) => {
+                    let message = json!({"type": "unsubscribe", "id": id, "servers": servers});
+                    match socket.send(Message::text(message.to_string())) {
+                        Ok(()) => {
+                            pending.insert(id, response);
+                        }
+                        Err(error) => {
+                            let _ = response.send(Err(error.to_string()));
+                            close = true;
+                            break;
+                        }
                     }
+                }
+                Ok(Command::CancelPending(id)) => {
+                    pending.remove(&id);
                 }
                 Ok(Command::Close) => {
                     close = true;

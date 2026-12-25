@@ -330,11 +330,24 @@ impl NetworkFrontend {
                 .unwrap_or_default()
         };
         match msg.get("type").and_then(Value::as_str) {
-            Some("subscribe") => lock(&client.subscribed).extend(servers(&msg)),
+            Some("subscribe") => {
+                lock(&client.subscribed).extend(servers(&msg));
+                if let Some(id) = msg.get("id") {
+                    let response =
+                        json!({"type": "response", "id": id, "ok": true, "result": Value::Null});
+                    let _ = client.outgoing.send(response.to_string());
+                }
+            }
             Some("unsubscribe") => {
                 let mut subscribed = lock(&client.subscribed);
                 for name in servers(&msg) {
                     subscribed.remove(&name);
+                }
+                drop(subscribed);
+                if let Some(id) = msg.get("id") {
+                    let response =
+                        json!({"type": "response", "id": id, "ok": true, "result": Value::Null});
+                    let _ = client.outgoing.send(response.to_string());
                 }
             }
             Some("request") => {

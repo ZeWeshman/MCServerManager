@@ -305,8 +305,10 @@ fn existing_cli_can_attach_to_the_shared_backend() {
         let script = server_dir.join("run.sh");
         fs::write(&script, SERVER_SCRIPT).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        cfg.servers
-            .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+        if name != "GAMMA" {
+            cfg.servers
+                .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+        }
     }
     let config_path = dir.path().join("config.json");
     let (frontend, rx) =
@@ -425,6 +427,94 @@ fn auto_start_refuses_an_unauthenticated_non_loopback_listener() {
         Err(error) => error,
     };
     assert!(error.contains("without an authentication token"));
+}
+
+#[test]
+fn two_frontends_share_server_state_events_and_config_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    for name in ["ALPHA", "BETA", "GAMMA"] {
+        let server_dir = dir.path().join(name);
+        fs::create_dir_all(&server_dir).unwrap();
+        let script = server_dir.join("run.sh");
+        fs::write(&script, SERVER_SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        if name != "GAMMA" {
+            cfg.servers
+                .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+        }
+    }
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let (frontend, rx) = NetworkFrontend::new_with_config(&cfg, config_path, "127.0.0.1", None);
+    let port = frontend.serve(0, rx).unwrap().port();
+    let url = format!("ws://127.0.0.1:{port}");
+    let first_client = Arc::new(NetworkClient::connect(&url, None).unwrap());
+    let second_client = Arc::new(NetworkClient::connect(&url, None).unwrap());
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    let first = RemoteServerManager::new(first_client.clone(), cfg.clone(), first_tx);
+    let second = RemoteServerManager::new(second_client.clone(), cfg.clone(), second_tx);
+
+    first.start("ALPHA");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (mut first_saw_log, mut second_saw_log) = (false, false);
+    while Instant::now() < deadline && !(first_saw_log && second_saw_log) {
+        if let Ok(event) = first_rx.recv_timeout(Duration::from_millis(50)) {
+            if let CoreEvent::Log { line, .. } = event {
+                first_saw_log |= line == "Done (1.0s)! ready";
+            }
+        }
+        if let Ok(event) = second_rx.recv_timeout(Duration::from_millis(50)) {
+            if let CoreEvent::Log { line, .. } = event {
+                second_saw_log |= line == "Done (1.0s)! ready";
+            }
+        }
+    }
+    assert!(
+        first_saw_log && second_saw_log,
+        "both remote managers should receive the same log"
+    );
+    assert!(first.info("ALPHA").unwrap().ready);
+    assert!(second.info("ALPHA").unwrap().ready);
+
+    second.send("ALPHA", "hello from frontend two");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut first_saw_command = false;
+    while Instant::now() < deadline {
+        if let Ok(CoreEvent::Log { line, .. }) = first_rx.recv_timeout(Duration::from_millis(100)) {
+            if line == "ran: hello from frontend two" {
+                first_saw_command = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        first_saw_command,
+        "frontend one should see commands sent by frontend two"
+    );
+
+    let mut updated = cfg.clone();
+    updated
+        .servers
+        .push(ServerEntry::new("GAMMA", &["bash", "./run.sh"], "GAMMA"));
+    first.save_config(&updated).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !second.names().contains(&"GAMMA".to_string()) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        second.names().contains(&"GAMMA".to_string()),
+        "config updates should reach every frontend"
+    );
+
+    first.stop("ALPHA", Duration::from_secs(2));
+    frontend.manager.force_kill_all();
+    frontend.shutdown();
 }
 
 #[test]
