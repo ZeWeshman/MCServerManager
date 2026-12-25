@@ -197,6 +197,66 @@ fn list_servers_describes_every_server() {
 }
 
 #[test]
+fn server_details_properties_and_crash_reports_are_available_over_the_api() {
+    let rig = Rig::new(None);
+    let mut ws = rig.connect();
+    let server_dir = rig.dir.path().join("ALPHA");
+    fs::write(
+        server_dir.join("server.properties"),
+        "# keep me\nmotd=hello\nmax-players=20\n",
+    )
+    .unwrap();
+    fs::create_dir_all(server_dir.join("crash-reports")).unwrap();
+    fs::write(
+        server_dir.join("crash-reports/crash-2026-12-25.txt"),
+        "Example crash report",
+    )
+    .unwrap();
+
+    let details = request(&mut ws, "details", "get_server", json!({"server": "ALPHA"}));
+    assert_eq!(details["ok"], true);
+    assert_eq!(details["result"]["name"], "ALPHA");
+    assert_eq!(details["result"]["status"], "stopped");
+    assert_eq!(details["result"]["has_properties"], true);
+
+    let properties = request(
+        &mut ws,
+        "props",
+        "get_properties",
+        json!({"server": "ALPHA"}),
+    );
+    assert_eq!(properties["ok"], true);
+    assert_eq!(
+        properties["result"],
+        json!([["motd", "hello"], ["max-players", "20"]])
+    );
+
+    let saved = request(
+        &mut ws,
+        "save",
+        "save_properties",
+        json!({
+            "server": "ALPHA",
+            "properties": [["motd", "Updated"], ["view-distance", "12"]]
+        }),
+    );
+    assert_eq!(saved["ok"], true);
+    let written = fs::read_to_string(server_dir.join("server.properties")).unwrap();
+    assert!(written.contains("# keep me"));
+    assert!(written.contains("motd=Updated"));
+    assert!(written.contains("view-distance=12"));
+
+    let crash = request(
+        &mut ws,
+        "crash",
+        "get_crash_report",
+        json!({"server": "ALPHA"}),
+    );
+    assert_eq!(crash["ok"], true);
+    assert_eq!(crash["result"]["content"], "Example crash report");
+}
+
+#[test]
 fn subscribed_clients_get_logs_and_status_pushes_others_do_not() {
     let rig = Rig::new(None);
     let mut watcher = rig.connect();

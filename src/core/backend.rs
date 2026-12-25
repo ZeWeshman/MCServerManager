@@ -1,0 +1,129 @@
+//! Shared application backend: the single owner of server processes and
+//! per-server companion connections. Frontends keep presentation state,
+//! while this object owns the state and services they all observe.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use super::util::lock;
+
+use super::{
+    CompanionClient, CompletionBroker, CoreEvent, PlayitManager, ServerManager, ServerSpec,
+};
+
+/// Shared, UI-independent application services. Clone the `Arc<Backend>`
+/// when multiple frontends in one process need to control the same servers.
+pub struct Backend {
+    pub manager: ServerManager,
+    pub playit: PlayitManager,
+    companions: HashMap<String, CompanionClient>,
+    broker: CompletionBroker,
+    event_subscribers: Arc<Mutex<Vec<Sender<CoreEvent>>>>,
+}
+
+impl Backend {
+    /// Create a backend and its event stream. Companion clients are started
+    /// once here, rather than independently by every attached frontend.
+    pub fn create(specs: Vec<ServerSpec>) -> (Arc<Self>, Receiver<CoreEvent>) {
+        let (tx, core_rx) = channel::<CoreEvent>();
+        let (first_tx, first_rx) = channel();
+        let event_subscribers = Arc::new(Mutex::new(vec![first_tx]));
+        let dispatcher_subscribers = event_subscribers.clone();
+        thread::Builder::new()
+            .name("backend-events".into())
+            .spawn(move || {
+                for event in core_rx {
+                    lock(&dispatcher_subscribers)
+                        .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+                }
+            })
+            .expect("failed to start backend event dispatcher");
+
+        let backend = Arc::new(Self::new(specs, tx, event_subscribers));
+        (backend, first_rx)
+    }
+
+    fn new(
+        specs: Vec<ServerSpec>,
+        tx: Sender<CoreEvent>,
+        event_subscribers: Arc<Mutex<Vec<Sender<CoreEvent>>>>,
+    ) -> Self {
+        let manager = ServerManager::new(tx.clone());
+        manager.load(specs.clone());
+
+        let mut companions = HashMap::new();
+        for spec in &specs {
+            let client = CompanionClient::new(&spec.name, PathBuf::from(&spec.cwd), tx.clone());
+            client.start();
+            companions.insert(spec.name.clone(), client);
+        }
+
+        Self {
+            manager,
+            playit: PlayitManager::new(tx),
+            companions,
+            broker: CompletionBroker::new(),
+            event_subscribers,
+        }
+    }
+
+    /// Subscribe to a private copy of backend events. Each frontend gets its
+    /// own receiver, so reading events in one UI cannot consume another UI's.
+    pub fn subscribe_events(&self) -> Receiver<CoreEvent> {
+        let (tx, rx) = channel();
+        lock(&self.event_subscribers).push(tx);
+        rx
+    }
+
+    /// Companion connection for a configured server, if one exists.
+    pub fn companion(&self, server: &str) -> Option<&CompanionClient> {
+        self.companions.get(server)
+    }
+
+    /// Resolve a completion response emitted by one of the companion clients.
+    pub fn resolve_completions(&self, request_id: u64, suggestions: Vec<String>) {
+        self.broker.resolve(request_id, suggestions);
+    }
+
+    /// Request command completions, returning an empty list when the
+    /// companion is disconnected or does not answer before the timeout.
+    pub fn complete(&self, server: &str, text: &str, timeout: std::time::Duration) -> Vec<String> {
+        self.companions
+            .get(server)
+            .filter(|client| client.connected())
+            .map(|client| self.broker.complete(client, text, timeout))
+            .unwrap_or_default()
+    }
+
+    /// Stop companion workers. Server process shutdown remains an explicit
+    /// decision for the application host.
+    pub fn shutdown(&self) {
+        for client in self.companions.values() {
+            client.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn event_subscribers_each_receive_the_same_event() {
+        let (backend, first) = Backend::create(Vec::new());
+        let second = backend.subscribe_events();
+
+        backend.manager.start("missing-server");
+
+        for events in [&first, &second] {
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(1)),
+                Ok(CoreEvent::Log { server, .. }) if server == "missing-server"
+            ));
+        }
+    }
+}

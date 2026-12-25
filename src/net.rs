@@ -1,8 +1,8 @@
 //! Network front-end: exposes the [`ServerManager`] over a WebSocket so
 //! non-Rust clients (starting with a client-side Minecraft mod, and the
 //! bundled `net-client.html`) can control and observe managed servers in
-//! real time. A peer to the CLI/TUI, not an add-on to one of them: run it
-//! *instead of* them, not alongside.
+//! real time. It hosts the shared [`Backend`] used by attached frontends;
+//! clients connect independently and observe the same server processes.
 //!
 //! Wire protocol (JSON text frames), identical to the Python version:
 //!
@@ -15,7 +15,7 @@
 //! * pushed `{"type":"event","event":"log"|"status"|"crash"|"stats"|"players",...}`
 //!   for subscribed servers
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,8 +31,9 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use crate::core::util::lock;
 use crate::core::{
-    list_mod_entries, toggle_mod_entry, CompanionClient, CompletionBroker, CoreEvent,
-    ServerManager, ServerSpec, Usage, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    find_latest_crash_report, list_mod_entries, read_properties, toggle_mod_entry,
+    write_properties, Backend, CoreEvent, ServerManager, ServerSpec, Usage, STOP_ALL_TIMEOUT,
+    STOP_TIMEOUT,
 };
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,10 +46,10 @@ struct Client {
 
 pub struct NetworkFrontend {
     pub manager: ServerManager,
+    backend: Arc<Backend>,
     host: String,
     token: Option<String>,
-    companions: HashMap<String, CompanionClient>,
-    broker: CompletionBroker,
+    owns_backend: bool,
     clients: Mutex<Vec<Arc<Client>>>,
     stop: AtomicBool,
     request_counter: AtomicU64,
@@ -62,29 +63,34 @@ impl NetworkFrontend {
         host: &str,
         token: Option<String>,
     ) -> (Arc<Self>, Receiver<CoreEvent>) {
-        let (tx, rx) = channel();
-        let manager = ServerManager::new(tx.clone());
-        manager.load(specs.clone());
-        // Companion stats don't flow through the manager: one client per
-        // server, owned here, same as every pane in the TUI owns its own.
-        let mut companions = HashMap::new();
-        for spec in &specs {
-            let client =
-                CompanionClient::new(&spec.name, std::path::PathBuf::from(&spec.cwd), tx.clone());
-            client.start();
-            companions.insert(spec.name.clone(), client);
-        }
-        let frontend = Arc::new(Self {
-            manager,
+        let (backend, rx) = Backend::create(specs);
+        (Self::build(backend, host, token, true), rx)
+    }
+
+    /// Attach the WebSocket API to an already-running backend. This is the
+    /// integration point for hosts that also provide an in-process frontend.
+    /// Subscribe to `backend` events separately and pass that receiver to
+    /// [`serve`](Self::serve) so every frontend gets its own event stream.
+    pub fn with_backend(backend: Arc<Backend>, host: &str, token: Option<String>) -> Arc<Self> {
+        Self::build(backend, host, token, false)
+    }
+
+    fn build(
+        backend: Arc<Backend>,
+        host: &str,
+        token: Option<String>,
+        owns_backend: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            manager: backend.manager.clone(),
+            backend,
             host: host.to_string(),
             token,
-            companions,
-            broker: CompletionBroker::new(),
+            owns_backend,
             clients: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             request_counter: AtomicU64::new(0),
-        });
-        (frontend, rx)
+        })
     }
 
     /// Bind and start serving on background threads. Pass port 0 to let the
@@ -129,8 +135,8 @@ impl NetworkFrontend {
     /// threads (they'd linger otherwise). Does not stop the game servers.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        for client in self.companions.values() {
-            client.stop();
+        if self.owns_backend {
+            self.backend.shutdown();
         }
     }
 
@@ -167,6 +173,10 @@ impl NetworkFrontend {
                 let body = json!({"event": "crash", "server": server, "exit_code": code});
                 (server, body)
             }
+            CoreEvent::CompanionConnected { server } => {
+                let body = json!({"event": "stats", "server": server, "connected": true});
+                (server, body)
+            }
             CoreEvent::CompanionDisconnected { server } => {
                 let body = json!({"event": "stats", "server": server, "connected": false});
                 (server, body)
@@ -189,12 +199,27 @@ impl NetworkFrontend {
                 suggestions,
                 ..
             } => {
-                self.broker.resolve(request_id, suggestions);
+                self.backend.resolve_completions(request_id, suggestions);
                 return;
             }
-            CoreEvent::CompanionConnected { .. }
-            | CoreEvent::PlayitLog(_)
-            | CoreEvent::Resources { .. } => return,
+            CoreEvent::PlayitLog(line) => {
+                let body = json!({"event": "playit_log", "line": line});
+                ("playit".to_string(), body)
+            }
+            CoreEvent::Resources { server, usage } => {
+                let usage = match usage {
+                    None => Value::Null,
+                    Some(Usage::Unavailable) => json!({"unavailable": true}),
+                    Some(Usage::Sample {
+                        cpu_percent,
+                        mem_mb,
+                    }) => {
+                        json!({"cpu_percent": cpu_percent, "mem_mb": mem_mb})
+                    }
+                };
+                let body = json!({"event": "resources", "server": server, "usage": usage});
+                (server, body)
+            }
         };
         let mut payload = body;
         payload["type"] = json!("event");
@@ -359,6 +384,86 @@ impl NetworkFrontend {
                     })
                     .collect(),
             )),
+            "get_server" => {
+                let name = text("server")?;
+                let spec = m
+                    .spec(&name)
+                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
+                let info = m
+                    .info(&name)
+                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
+                Ok(json!({
+                    "name": spec.name,
+                    "command": spec.command,
+                    "cwd": spec.cwd,
+                    "color": spec.color,
+                    "stop_command": spec.stop_command,
+                    "ready_pattern": spec.ready_pattern,
+                    "use_conpty": spec.use_conpty,
+                    "status": self.status_of(&name),
+                    "running": info.running,
+                    "ready": info.ready,
+                    "pending_exit_code": info.pending_exit_code,
+                    "started_at": info.started_at,
+                    "has_properties": spec.has_server_properties(),
+                    "has_mods": spec.has_mods(),
+                    "has_plugins": spec.has_plugins(),
+                }))
+            }
+            "get_properties" => {
+                let name = text("server")?;
+                let spec = m
+                    .spec(&name)
+                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
+                Ok(json!(read_properties(
+                    &std::path::Path::new(&spec.cwd).join("server.properties")
+                )))
+            }
+            "save_properties" => {
+                let name = text("server")?;
+                let spec = m
+                    .spec(&name)
+                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
+                if m.info(&name).is_some_and(|info| info.running) {
+                    return Err(format!(
+                        "{name} is running; stop it before editing server.properties"
+                    ));
+                }
+                let updates = params
+                    .get("properties")
+                    .and_then(Value::as_array)
+                    .ok_or("'properties'")?;
+                let mut pairs = Vec::with_capacity(updates.len());
+                for item in updates {
+                    let pair = item
+                        .as_array()
+                        .filter(|pair| pair.len() == 2)
+                        .ok_or("each property must be a [key, value] pair")?;
+                    let key = pair[0].as_str().ok_or("property key must be a string")?;
+                    let value = pair[1].as_str().ok_or("property value must be a string")?;
+                    pairs.push((key.to_string(), value.to_string()));
+                }
+                write_properties(
+                    &std::path::Path::new(&spec.cwd).join("server.properties"),
+                    &pairs,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(Value::Null)
+            }
+            "get_crash_report" => {
+                let name = text("server")?;
+                let spec = m
+                    .spec(&name)
+                    .ok_or_else(|| format!("unknown server: '{name}'"))?;
+                let started_at = m.info(&name).map_or(0.0, |info| info.started_at);
+                let Some(path) =
+                    find_latest_crash_report(std::path::Path::new(&spec.cwd), started_at)
+                else {
+                    return Ok(Value::Null);
+                };
+                let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+                Ok(json!({ "path": path, "content": content }))
+            }
             "start" => {
                 m.start(&text("server")?);
                 Ok(Value::Null)
@@ -393,6 +498,26 @@ impl NetworkFrontend {
             }),
             "stop_all" => {
                 m.stop_all(seconds(STOP_ALL_TIMEOUT.as_secs_f64()));
+                Ok(Value::Null)
+            }
+            "playit_start" => {
+                self.backend.playit.start();
+                Ok(Value::Null)
+            }
+            "playit_stop" => {
+                self.backend.playit.stop();
+                Ok(Value::Null)
+            }
+            "playit_status" => {
+                self.backend.playit.status();
+                Ok(Value::Null)
+            }
+            "playit_restart" => {
+                self.backend.playit.restart();
+                Ok(Value::Null)
+            }
+            "playit_attach" => {
+                self.backend.playit.attach();
                 Ok(Value::Null)
             }
             "list_mods" => {
@@ -431,15 +556,11 @@ impl NetworkFrontend {
             }
             "complete" => {
                 let name = text("server")?;
-                let client = self.companions.get(&name).filter(|c| c.connected());
-                let suggestions = match client {
-                    None => Vec::new(),
-                    Some(client) => {
-                        self.broker
-                            .complete(client, &text("text")?, Duration::from_secs(5))
-                    }
-                };
-                Ok(json!(suggestions))
+                Ok(json!(self.backend.complete(
+                    &name,
+                    &text("text")?,
+                    Duration::from_secs(5),
+                )))
             }
             other => Err(format!("unknown method: '{other}'")),
         }

@@ -2,6 +2,7 @@
 //! terminals or widgets - everything is reported back as [`CoreEvent`]s on
 //! an `mpsc` channel handed in at construction time.
 
+pub mod backend;
 pub mod companion;
 pub mod config;
 pub mod crash;
@@ -17,6 +18,7 @@ pub mod sparkline;
 pub mod tmux;
 pub mod util;
 
+pub use backend::Backend;
 pub use companion::{CompanionClient, CompletionBroker};
 pub use config::{
     load_config, resolve_config_path, save_config, servers_from_config, Config, ConfigError,
