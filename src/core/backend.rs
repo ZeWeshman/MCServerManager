@@ -19,7 +19,8 @@ use super::{
 pub struct Backend {
     pub manager: ServerManager,
     pub playit: PlayitManager,
-    companions: HashMap<String, CompanionClient>,
+    companions: Mutex<HashMap<String, Arc<CompanionClient>>>,
+    event_tx: Sender<CoreEvent>,
     broker: CompletionBroker,
     event_subscribers: Arc<Mutex<Vec<Sender<CoreEvent>>>>,
 }
@@ -58,13 +59,14 @@ impl Backend {
         for spec in &specs {
             let client = CompanionClient::new(&spec.name, PathBuf::from(&spec.cwd), tx.clone());
             client.start();
-            companions.insert(spec.name.clone(), client);
+            companions.insert(spec.name.clone(), Arc::new(client));
         }
 
         Self {
             manager,
-            playit: PlayitManager::new(tx),
-            companions,
+            playit: PlayitManager::new(tx.clone()),
+            companions: Mutex::new(companions),
+            event_tx: tx,
             broker: CompletionBroker::new(),
             event_subscribers,
         }
@@ -78,9 +80,29 @@ impl Backend {
         rx
     }
 
-    /// Companion connection for a configured server, if one exists.
-    pub fn companion(&self, server: &str) -> Option<&CompanionClient> {
-        self.companions.get(server)
+    /// Replace the configured server set at runtime. Existing process
+    /// supervision is delegated to ServerManager::load; companion workers
+    /// are restarted against the new configured directories.
+    pub fn replace_servers(&self, specs: Vec<ServerSpec>) {
+        self.manager.load(specs.clone());
+        let mut companions = lock(&self.companions);
+        for client in companions.values() {
+            client.stop();
+        }
+        companions.clear();
+        for spec in specs {
+            // ServerManager deliberately keeps the old spec for a server
+            // that is still running; keep its companion pointed at that
+            // process's directory until the next config reload after stop.
+            let runtime_spec = self.manager.spec(&spec.name).unwrap_or(spec);
+            let client = CompanionClient::new(
+                &runtime_spec.name,
+                PathBuf::from(&runtime_spec.cwd),
+                self.event_tx.clone(),
+            );
+            client.start();
+            companions.insert(runtime_spec.name, Arc::new(client));
+        }
     }
 
     /// Resolve a completion response emitted by one of the companion clients.
@@ -91,17 +113,17 @@ impl Backend {
     /// Request command completions, returning an empty list when the
     /// companion is disconnected or does not answer before the timeout.
     pub fn complete(&self, server: &str, text: &str, timeout: std::time::Duration) -> Vec<String> {
-        self.companions
-            .get(server)
+        let client = lock(&self.companions).get(server).cloned();
+        client
             .filter(|client| client.connected())
-            .map(|client| self.broker.complete(client, text, timeout))
+            .map(|client| self.broker.complete(&client, text, timeout))
             .unwrap_or_default()
     }
 
     /// Stop companion workers. Server process shutdown remains an explicit
     /// decision for the application host.
     pub fn shutdown(&self) {
-        for client in self.companions.values() {
+        for client in lock(&self.companions).values() {
             client.stop();
         }
     }

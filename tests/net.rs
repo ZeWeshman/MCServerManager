@@ -197,6 +197,68 @@ fn list_servers_describes_every_server() {
 }
 
 #[test]
+fn config_can_be_read_saved_and_applied_to_the_shared_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        base_dir: dir.path().to_string_lossy().into_owned(),
+        servers: vec![],
+        ..Config::default()
+    };
+    for name in ["ALPHA", "BETA", "GAMMA"] {
+        let server_dir = dir.path().join(name);
+        fs::create_dir_all(&server_dir).unwrap();
+        let script = server_dir.join("run.sh");
+        fs::write(&script, SERVER_SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        if name != "GAMMA" {
+            cfg.servers
+                .push(ServerEntry::new(name, &["bash", "./run.sh"], name));
+        }
+    }
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let (frontend, rx) =
+        NetworkFrontend::new_with_config(&cfg, config_path.clone(), "127.0.0.1", None);
+    let port = frontend.serve(0, rx).unwrap().port();
+    let mut ws = {
+        let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+        Ws::new(ws)
+    };
+
+    subscribe(&mut ws, &["ALPHA"]);
+    let fetched = request(&mut ws, "get", "get_config", json!({}));
+    assert_eq!(fetched["ok"], true);
+    let mut updated = fetched["result"].clone();
+    updated["servers"] = json!([
+        {"name": "BETA", "command": ["bash", "./run.sh"], "cwd": "BETA"},
+        {"name": "GAMMA", "command": ["bash", "./run.sh"], "cwd": "GAMMA"}
+    ]);
+    let saved = request(&mut ws, "save", "save_config", json!({"config": updated}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["result"]["server_count"], 2);
+    let changed = recv(&mut ws, Duration::from_secs(1)).expect("config_changed event");
+    assert_eq!(changed["event"], "config_changed");
+
+    let listed = request(&mut ws, "list", "list_servers", json!({}));
+    assert_eq!(listed["ok"], true);
+    assert_eq!(
+        listed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|server| server["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["BETA", "GAMMA"]
+    );
+    let persisted: Config = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(persisted.servers.len(), 2);
+    assert_eq!(persisted.servers[1].name, "GAMMA");
+
+    frontend.manager.force_kill_all();
+    frontend.shutdown();
+}
+
+#[test]
 fn server_details_properties_and_crash_reports_are_available_over_the_api() {
     let rig = Rig::new(None);
     let mut ws = rig.connect();

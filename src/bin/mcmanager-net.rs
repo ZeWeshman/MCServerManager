@@ -8,8 +8,7 @@ mod app {
     use std::time::Duration;
 
     use mcmanager::core::{
-        load_config, maybe_reexec_in_tmux, resolve_config_path, servers_from_config,
-        STOP_ALL_TIMEOUT,
+        load_config, maybe_reexec_in_tmux, resolve_config_path, STOP_ALL_TIMEOUT,
     };
     use mcmanager::net::NetworkFrontend;
     #[cfg(unix)]
@@ -57,7 +56,8 @@ mod app {
                 }
             }
         }
-        let cfg = match load_config(&resolve_config_path(explicit)) {
+        let config_path = resolve_config_path(explicit);
+        let cfg = match load_config(&config_path) {
             Ok(cfg) => cfg,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -81,8 +81,9 @@ mod app {
             eprintln!("warning: couldn't install Ctrl+C handler: {err}");
         }
 
-        let (frontend, rx) = NetworkFrontend::new(
-            servers_from_config(&cfg),
+        let (frontend, rx) = NetworkFrontend::new_with_config(
+            &cfg,
+            config_path,
             &cfg.network.host,
             cfg.network.token.clone(),
         );

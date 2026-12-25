@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -31,9 +32,9 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use crate::core::util::lock;
 use crate::core::{
-    find_latest_crash_report, list_mod_entries, read_properties, toggle_mod_entry,
-    write_properties, Backend, CoreEvent, ServerManager, ServerSpec, Usage, STOP_ALL_TIMEOUT,
-    STOP_TIMEOUT,
+    find_latest_crash_report, list_mod_entries, read_properties, save_config, servers_from_config,
+    toggle_mod_entry, write_properties, Backend, Config, CoreEvent, ServerManager, ServerSpec,
+    Usage, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
 };
 
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,6 +51,8 @@ pub struct NetworkFrontend {
     host: String,
     token: Option<String>,
     owns_backend: bool,
+    config_path: Option<PathBuf>,
+    config_lock: Mutex<()>,
     clients: Mutex<Vec<Arc<Client>>>,
     stop: AtomicBool,
     request_counter: AtomicU64,
@@ -64,7 +67,23 @@ impl NetworkFrontend {
         token: Option<String>,
     ) -> (Arc<Self>, Receiver<CoreEvent>) {
         let (backend, rx) = Backend::create(specs);
-        (Self::build(backend, host, token, true), rx)
+        (Self::build(backend, host, token, true, None), rx)
+    }
+
+    /// Create a network frontend with access to the persisted application
+    /// config. Config reads/writes are exposed over the API, and a successful
+    /// save reloads the shared runtime server set.
+    pub fn new_with_config(
+        cfg: &Config,
+        config_path: PathBuf,
+        host: &str,
+        token: Option<String>,
+    ) -> (Arc<Self>, Receiver<CoreEvent>) {
+        let (backend, rx) = Backend::create(servers_from_config(cfg));
+        (
+            Self::build(backend, host, token, true, Some(config_path)),
+            rx,
+        )
     }
 
     /// Attach the WebSocket API to an already-running backend. This is the
@@ -72,7 +91,7 @@ impl NetworkFrontend {
     /// Subscribe to `backend` events separately and pass that receiver to
     /// [`serve`](Self::serve) so every frontend gets its own event stream.
     pub fn with_backend(backend: Arc<Backend>, host: &str, token: Option<String>) -> Arc<Self> {
-        Self::build(backend, host, token, false)
+        Self::build(backend, host, token, false, None)
     }
 
     fn build(
@@ -80,6 +99,7 @@ impl NetworkFrontend {
         host: &str,
         token: Option<String>,
         owns_backend: bool,
+        config_path: Option<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
             manager: backend.manager.clone(),
@@ -87,6 +107,8 @@ impl NetworkFrontend {
             host: host.to_string(),
             token,
             owns_backend,
+            config_path,
+            config_lock: Mutex::new(()),
             clients: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             request_counter: AtomicU64::new(0),
@@ -369,6 +391,31 @@ impl NetworkFrontend {
         };
         let m = &self.manager;
         match method {
+            "get_config" => {
+                let path = self
+                    .config_path
+                    .as_ref()
+                    .ok_or("config access is not enabled")?;
+                let cfg = crate::core::load_config(path).map_err(|error| error.to_string())?;
+                serde_json::to_value(cfg).map_err(|error| error.to_string())
+            }
+            "save_config" => {
+                let _config_guard = lock(&self.config_lock);
+                let path = self
+                    .config_path
+                    .as_ref()
+                    .ok_or("config access is not enabled")?;
+                let value = params.get("config").cloned().ok_or("'config'")?;
+                let cfg: Config =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                save_config(path, &cfg).map_err(|error| error.to_string())?;
+                self.backend.replace_servers(servers_from_config(&cfg));
+                let event = json!({"type": "event", "event": "config_changed"}).to_string();
+                for client in lock(&self.clients).iter() {
+                    let _ = client.outgoing.send(event.clone());
+                }
+                Ok(json!({"saved": true, "server_count": cfg.servers.len()}))
+            }
             "list_servers" => Ok(Value::Array(
                 m.names()
                     .into_iter()
