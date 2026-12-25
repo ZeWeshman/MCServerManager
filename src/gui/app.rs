@@ -1,6 +1,7 @@
 //! The application window: toolbar, tab per server, status bar, dialogs.
 
 use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -874,11 +875,43 @@ fn open_server_folder(path: &std::path::Path) -> Result<(), String> {
         return Err(format!("{} is not an existing directory.", path.display()));
     }
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = Command::new("explorer");
-        c.arg(path);
-        c
-    };
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_command: i32,
+            ) -> *mut c_void;
+        }
+
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // A null verb asks the Windows Shell to use the folder's registered default
+        // action, allowing third-party file managers registered by the user to handle it.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(format!(
+                "Windows Shell failed to open the folder (code {}).",
+                result as isize
+            ));
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut c = Command::new("open");
@@ -891,6 +924,7 @@ fn open_server_folder(path: &std::path::Path) -> Result<(), String> {
         c.arg(path);
         c
     };
+    #[cfg(not(target_os = "windows"))]
     command
         .spawn()
         .map(|_| ())
