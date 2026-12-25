@@ -1130,10 +1130,10 @@ mod tests {
                     replay.get("type").and_then(Value::as_str),
                     Some("subscribe")
                 );
-                assert_eq!(replay.get("servers").unwrap()[0], "ALPHA");
+                assert_eq!(replay.get("servers").unwrap(), &json!(["BETA"]));
                 reconnected_tx.send(()).unwrap();
                 second.send(Message::text(json!({
-                "type": "event", "event": "status", "server": "ALPHA", "status": "running"
+                "type": "event", "event": "status", "server": "BETA", "status": "running"
             }).to_string())).unwrap();
                 thread::sleep(Duration::from_millis(100));
             });
@@ -1151,6 +1151,10 @@ mod tests {
             !client.is_connected(),
             "client did not notice the lost backend"
         );
+        // Subscription changes made while offline are retained and replayed
+        // on the next backend session, even though no server can ack them yet.
+        assert!(client.subscribe(["BETA".to_string()]).is_err());
+        assert!(client.unsubscribe(["ALPHA".to_string()]).is_err());
         reconnected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !client.is_connected() && Instant::now() < deadline {
@@ -1161,7 +1165,7 @@ mod tests {
             .recv_event_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
-        assert_eq!(event.get("server").and_then(Value::as_str), Some("ALPHA"));
+        assert_eq!(event.get("server").and_then(Value::as_str), Some("BETA"));
         client.close();
         server.join().unwrap();
     }
