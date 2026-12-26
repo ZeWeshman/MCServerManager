@@ -924,6 +924,10 @@ fn draw_props(
     );
 
     let visible = rows as usize;
+    ctx.wheel.push((
+        sub(area, area.x, y + 2, area.width, rows),
+        WheelTarget::Props(visible),
+    ));
     if props.row < props.scroll {
         props.scroll = props.row;
     } else if props.row >= props.scroll + visible {
@@ -1021,6 +1025,10 @@ fn draw_mods(
         sub(area, area.x, y, area.width, 1),
     );
     let visible = rows as usize;
+    ctx.wheel.push((
+        sub(area, area.x, y + 1, area.width, rows),
+        WheelTarget::Mods(section, visible),
+    ));
     if list.cursor < list.scroll {
         list.scroll = list.cursor;
     } else if list.cursor >= list.scroll + visible {

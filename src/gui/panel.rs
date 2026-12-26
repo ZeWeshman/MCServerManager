@@ -767,21 +767,26 @@ impl ServerPanel {
                             }
                         });
                         if let Some(rows) = &mut self.props {
-                            egui::Grid::new(("props", &self.spec.name))
-                                .num_columns(2)
-                                .striped(true)
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("Key").strong());
-                                    ui.label(RichText::new("Value").strong());
-                                    ui.end_row();
-                                    for (key, value) in rows.iter_mut() {
-                                        ui.label(key.as_str());
-                                        ui.add(
-                                            TextEdit::singleline(value)
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                        ui.end_row();
-                                    }
+                                    egui::Grid::new(("props", &self.spec.name))
+                                        .num_columns(2)
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Key").strong());
+                                            ui.label(RichText::new("Value").strong());
+                                            ui.end_row();
+                                            for (key, value) in rows.iter_mut() {
+                                                ui.label(key.as_str());
+                                                ui.add(
+                                                    TextEdit::singleline(value)
+                                                        .desired_width(f32::INFINITY),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
                         }
                     });
@@ -810,12 +815,17 @@ impl ServerPanel {
             ui.set_width(ui.available_width());
             ui.heading(kind);
             ui.label("Changes apply now when stopped, or on the next stop when running.");
-            for entry in &entries {
-                let mut enabled = entry.enabled;
-                if ui.checkbox(&mut enabled, &entry.name).changed() {
-                    toggled = Some((entry.name.clone(), enabled));
-                }
-            }
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for entry in &entries {
+                        let mut enabled = entry.enabled;
+                        if ui.checkbox(&mut enabled, &entry.name).changed() {
+                            toggled = Some((entry.name.clone(), enabled));
+                        }
+                    }
+                });
             if ui.button("Reload").clicked() {
                 reload = true;
             }

@@ -563,6 +563,45 @@ impl App {
                     }
                 }
             }
+            Some(WheelTarget::Props(visible)) => {
+                if let Some(pane) = self
+                    .active
+                    .checked_sub(1)
+                    .and_then(|i| self.panes.get_mut(i))
+                {
+                    if let Some(props) = pane.props.as_mut() {
+                        let max_scroll = props.rows.len().saturating_sub(visible);
+                        props.scroll = if delta > 0 {
+                            props.scroll.saturating_sub(delta as usize)
+                        } else {
+                            (props.scroll + delta.unsigned_abs()).min(max_scroll)
+                        };
+                        props.row = props.scroll.min(props.rows.len().saturating_sub(1));
+                    }
+                }
+            }
+            Some(WheelTarget::Mods(section, visible)) => {
+                if let Some(pane) = self
+                    .active
+                    .checked_sub(1)
+                    .and_then(|i| self.panes.get_mut(i))
+                {
+                    let list = match section {
+                        Section::Mods => pane.mods.as_mut(),
+                        Section::Plugins => pane.plugins.as_mut(),
+                        Section::Props => None,
+                    };
+                    if let Some(list) = list {
+                        let max_scroll = list.entries.len().saturating_sub(visible);
+                        list.scroll = if delta > 0 {
+                            list.scroll.saturating_sub(delta as usize)
+                        } else {
+                            (list.scroll + delta.unsigned_abs()).min(max_scroll)
+                        };
+                        list.cursor = list.scroll.min(list.entries.len().saturating_sub(1));
+                    }
+                }
+            }
             Some(WheelTarget::CrashText) => {
                 if let Some(Modal::CrashReport(c)) = self.modals.last_mut() {
                     c.scroll_by(-delta);

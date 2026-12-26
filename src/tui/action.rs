@@ -76,6 +76,8 @@ pub struct Hit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelTarget {
     Log,
+    Props(usize),
+    Mods(Section, usize),
     CrashText,
     ModalList,
 }
