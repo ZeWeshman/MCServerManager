@@ -25,7 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.function.Function;
 
 /**
- * A loopback-only TCP socket that streams tick/player data to, and answers
+ * A loopback-only TCP socket that streams optional telemetry/player data to, and answers
  * command-completion requests from, the MCServerManager companion client.
  *
  * Nothing here is loader-specific - it only needs the server's working
@@ -72,9 +72,9 @@ public class CompanionServer {
                 return t;
             });
             executor.submit(this::acceptLoop);
-            Constants.LOG.info("Companion socket listening on 127.0.0.1:{}", serverSocket.getLocalPort());
+            Constants.LOG.info("Companion socket listening on 127.0.0.1:" + serverSocket.getLocalPort());
         } catch (IOException e) {
-            Constants.LOG.error("Failed to start companion socket - the manager just won't see live stats for this server", e);
+            Constants.LOG.log(java.util.logging.Level.SEVERE, "Failed to start companion socket; companion features will be unavailable", e);
         }
     }
 
@@ -108,7 +108,7 @@ public class CompanionServer {
                 executor.submit(handler::readLoop);
             } catch (IOException e) {
                 if (running) {
-                    Constants.LOG.warn("Companion socket accept failed", e);
+                    Constants.LOG.log(java.util.logging.Level.WARNING, "Companion socket accept failed", e);
                 }
             }
         }

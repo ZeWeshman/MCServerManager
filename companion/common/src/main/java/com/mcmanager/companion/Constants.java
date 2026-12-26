@@ -1,11 +1,10 @@
 package com.mcmanager.companion;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.logging.Logger;
 
 public final class Constants {
     public static final String MOD_ID = "mcmanagercompanion";
     public static final String VERSION = "0.2.0";
-    public static final Logger LOG = LoggerFactory.getLogger("MCManagerCompanion");
+    public static final Logger LOG = Logger.getLogger("MCManagerCompanion");
     private Constants() {}
 }

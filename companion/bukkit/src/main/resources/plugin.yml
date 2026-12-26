@@ -1,0 +1,6 @@
+name: MCManagerCompanion
+version: ${version}
+main: com.mcmanager.companion.bukkit.CompanionBukkitPlugin
+api-version: '1.20'
+author: MCServerManager
+description: Local companion bridge for MCServerManager.

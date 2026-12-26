@@ -29,3 +29,45 @@ tasks.register('universalJar', Jar) {
 }
 
 tasks.named('assemble') { dependsOn 'universalJar' }
+
+
+tasks.register('pluginJar', Jar) {
+    group = 'build'
+    description = 'Assembles the Bukkit/Spigot/Paper and Velocity plugin adapters into one plugin jar.'
+    archiveFileName = 'mcmanager-companion-plugin.jar'
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+    dependsOn ':bukkit:jar', ':velocity:jar'
+    from({ zipTree(project(':bukkit').tasks.named('jar').get().archiveFile.get().asFile) }) {
+        exclude 'META-INF/MANIFEST.MF'
+    }
+    from({ zipTree(project(':velocity').tasks.named('jar').get().archiveFile.get().asFile) }) {
+        exclude 'META-INF/MANIFEST.MF'
+    }
+    from(project(':common').sourceSets.main.output)
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    manifest.attributes(
+        'Implementation-Title': 'MCManager Companion Plugin',
+        'Implementation-Version': project.version
+    )
+}
+
+tasks.register('modJar') {
+    group = 'build'
+    description = 'Builds the mod-loader companion jar.'
+    dependsOn 'universalJar'
+    doLast {
+        copy {
+            from layout.buildDirectory.file('universal/mcmanager-companion.jar')
+            into layout.buildDirectory.dir('distributions')
+            rename { 'mcmanager-companion-mod.jar' }
+        }
+    }
+}
+
+tasks.register('companionJars') {
+    group = 'build'
+    description = 'Builds the mod and plugin companion jars.'
+    dependsOn 'modJar', 'pluginJar'
+}
+
+tasks.named('assemble') { dependsOn 'pluginJar', 'modJar' }

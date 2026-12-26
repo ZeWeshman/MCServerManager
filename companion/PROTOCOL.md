@@ -1,6 +1,6 @@
 # Companion socket protocol
 
-The mod opens a TCP socket bound to `127.0.0.1` only (never reachable off
+The companion opens a TCP socket bound to `127.0.0.1` only (never reachable off
 the local machine) on an OS-assigned port, and writes that port number as
 plain text to `.mcmanager-companion-port` in the server's own working
 directory - the same directory MCServerManager already knows as each
@@ -13,22 +13,22 @@ directions.
 
 ## On connect
 
-The mod sends this immediately, unprompted, so the client can confirm
-it's actually talking to the companion mod:
+The companion sends this immediately, unprompted, so the client can confirm
+it's actually talking to a companion implementation:
 
 ```json
 {"type": "hello", "mod_id": "mcmanagercompanion", "mod_version": "0.2.0"}
 ```
 
-## Pushed by the mod (no request needed)
+## Pushed by the companion (no request needed)
 
-Once per tick, only sent while at least one client is connected:
+Mod adapters may send this once per tick, only while at least one client is connected:
 
 ```json
 {"type": "tick", "mspt": 12.34, "tps": 20.0}
 ```
 
-Once a second, and whenever the online player set changes:
+Mod and plugin adapters send this once a second and whenever the online player set changes:
 
 ```json
 {"type": "players", "online": ["Melvin", "Friend2"], "count": 2, "max": 10}
@@ -36,7 +36,7 @@ Once a second, and whenever the online player set changes:
 
 ## Requested by the client
 
-Command autocomplete - correlated by `id` (client picks any string, e.g.
+Command autocomplete (where supported by the platform) - correlated by `id` (client picks any string, e.g.
 a short random token per request):
 
 ```json
@@ -52,7 +52,11 @@ a short random token per request):
 completed word - so the client can just replace its input value outright
 rather than doing its own range math.
 
-## Notes for the Python client
+## Platform capabilities
+
+The mod-loader adapter reports tick metrics, players and command suggestions. The Bukkit-compatible and Velocity plugin adapters report players and command suggestions, but do not send tick metrics. Clients must treat message types independently; absence of a `tick` message does not mean the companion is disconnected.
+
+## Notes for the manager client
 
 - Reconnect-on-failure: the socket may not exist yet when a server starts
   (there's a startup window before the mod's socket is listening), and it
