@@ -1,21 +1,17 @@
 {
-    "schemaVersion": 1,
-    "id": "${mod_id}",
-    "version": "${version}",
-    "name": "${mod_name}",
-    "description": "${description}",
-    "authors": ["${mod_author}"],
-    "license": "${license}",
-    "environment": "server",
-    "entrypoints": {
-        "server": [
-            "com.mcmanager.companion.fabric.CompanionModFabric"
-        ]
-    },
-    "depends": {
-        "fabricloader": ">=${fabric_loader_version}",
-        "fabric-api": "*",
-        "minecraft": "${minecraft_version}",
-        "java": ">=${java_version}"
-    }
+  "schemaVersion": 1,
+  "id": "mcmanagercompanion",
+  "version": "${version}",
+  "name": "MCManager Companion",
+  "description": "Exposes MSPT/TPS, online players and command autocomplete to MCServerManager.",
+  "authors": ["Melvin"],
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": { "server": ["com.mcmanager.companion.fabric.CompanionModFabric"] },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "fabric-api": "*",
+    "minecraft": "~26.3",
+    "java": ">=25"
+  }
 }

@@ -1,21 +1,21 @@
 modLoader = "javafml"
-loaderVersion = "${neoforge_loader_version_range}"
-license = "${license}"
+loaderVersion = "[4,)"
+license = "MIT"
 [[mods]]
-modId = "${mod_id}"
+modId = "mcmanagercompanion"
 version = "${version}"
-displayName = "${mod_name}"
-authors = "${mod_author}"
-description = '''${description}'''
-[[dependencies.${mod_id}]]
+displayName = "MCManager Companion"
+authors = "Melvin"
+description = '''Exposes MSPT/TPS, online players and command autocomplete to MCServerManager.'''
+[[dependencies.mcmanagercompanion]]
 modId = "neoforge"
 type = "required"
-versionRange = "[${neoforge_version},)"
+versionRange = "[21.1.268,)"
 ordering = "NONE"
 side = "SERVER"
-[[dependencies.${mod_id}]]
+[[dependencies.mcmanagercompanion]]
 modId = "minecraft"
 type = "required"
-versionRange = "${minecraft_version_range}"
+versionRange = "[1.21.1,1.22)"
 ordering = "NONE"
 side = "SERVER"

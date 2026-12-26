@@ -17,7 +17,7 @@ The mod sends this immediately, unprompted, so the client can confirm
 it's actually talking to the companion mod:
 
 ```json
-{"type": "hello", "mod_id": "mcmanagercompanion", "mod_version": "0.1.0"}
+{"type": "hello", "mod_id": "mcmanagercompanion", "mod_version": "0.2.0"}
 ```
 
 ## Pushed by the mod (no request needed)

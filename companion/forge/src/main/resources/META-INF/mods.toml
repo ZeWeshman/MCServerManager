@@ -1,0 +1,21 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="MIT"
+[[mods]]
+modId="mcmanagercompanion"
+version="${version}"
+displayName="MCManager Companion"
+authors="Melvin"
+description='''Exposes MSPT/TPS, online players and command autocomplete to MCServerManager.'''
+[[dependencies.mcmanagercompanion]]
+modId="forge"
+mandatory=true
+versionRange="[47.4.21,)"
+ordering="NONE"
+side="SERVER"
+[[dependencies.mcmanagercompanion]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.20.1,1.20.2)"
+ordering="NONE"
+side="SERVER"

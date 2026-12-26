@@ -1,21 +1,25 @@
-plugins {
-    id 'multiloader-loader'
-    id 'net.neoforged.moddev'
-}
+plugins { id 'net.neoforged.moddev' }
+
+base { archivesName = 'mcmanager-companion-neoforge' }
 
 neoForge {
     version = neoforge_version
-    runs {
-        configureEach {
-            systemProperty('neoforge.enabledGameTestNamespaces', mod_id)
-        }
-        server {
-            server()
-        }
-    }
     mods {
-        "${mod_id}" {
-            sourceSet sourceSets.main
-        }
+        mcmanagercompanion { sourceSet sourceSets.main }
     }
+}
+
+dependencies { compileOnly project(':common') }
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+tasks.withType(JavaCompile).configureEach { options.release = 17; options.encoding = 'UTF-8' }
+configurations.compileClasspath.attributes.attribute(
+    org.gradle.api.attributes.java.TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 21)
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching(['META-INF/mods.toml', 'META-INF/neoforge.mods.toml']) { expand(version: project.version) }
 }
