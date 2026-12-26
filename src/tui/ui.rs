@@ -1127,7 +1127,7 @@ fn button_row(
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, ctx: &mut Ctx<'_>) {
-    let rows: [(&str, &str); 22] = [
+    let rows: [(&str, &str); 23] = [
         ("GLOBAL", ""),
         ("F1", "this help"),
         ("F2", "manage servers (add / edit / remove)"),
@@ -1159,6 +1159,10 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &mut Ctx<'_>) {
         ("F5 F6 F7 F8", "start, stop, restart, status"),
         ("F9 / F10", "attach (live) / detach"),
         ("MOUSE", "click tabs, buttons, sections; wheel scrolls logs"),
+        (
+            "Shift+drag",
+            "select log text in the terminal; Ctrl+Shift+C copies it",
+        ),
     ];
     let w = 74.min(area.width);
     let h = (rows.len() as u16 + 4).min(area.height);
