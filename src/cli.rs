@@ -25,7 +25,7 @@ use crate::net::client::{NetworkClient, RemoteServerManager};
 use rustyline::{Context, Editor, ExternalPrinter, Helper};
 
 use crate::core::{
-    find_latest_crash_report, list_mod_entries, notify, read_properties, render_sparkline,
+    find_latest_crash_report, list_mod_entries, notify, read_properties, render_tps_sparkline,
     servers_from_config, CompanionClient, CompletionBroker, Config, CoreEvent, ModEntry,
     PlayitManager, ServerControl, ServerManager, ServerSpec, TickHistory, STOP_ALL_TIMEOUT,
 };
@@ -884,7 +884,7 @@ impl CliApp {
         if state.history.len() > 1 {
             parts.push(format!(
                 "TPS trend {}",
-                render_sparkline(&state.history.tps(), 0.0, 20.0)
+                render_tps_sparkline(&state.history.tps())
             ));
         }
         if let Some((online, count, max)) = &state.players {

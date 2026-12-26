@@ -39,5 +39,5 @@ pub use process::{
 };
 pub use properties::{read_properties, write_properties};
 pub use resources::{ResourceMonitor, Usage};
-pub use sparkline::render_sparkline;
+pub use sparkline::{render_sparkline, render_tps_sparkline};
 pub use tmux::maybe_reexec_in_tmux;

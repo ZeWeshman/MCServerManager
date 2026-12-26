@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::core::{
-    list_mod_entries, read_properties, render_sparkline, CompanionClient, CoreEvent, ModEntry,
+    list_mod_entries, read_properties, render_tps_sparkline, CompanionClient, CoreEvent, ModEntry,
     ServerControl, ServerInfo, ServerSpec, TickHistory, Usage,
 };
 
@@ -420,10 +420,7 @@ impl ServerPane {
         };
         let mut text = format!("MSPT {mspt:5.1}  TPS {tps:4.1}");
         if !self.history.is_empty() {
-            text.push_str(&format!(
-                "  {}",
-                render_sparkline(&self.history.tps(), 0.0, 20.0)
-            ));
+            text.push_str(&format!("  {}", render_tps_sparkline(&self.history.tps())));
         }
         if let Some((online, count, max)) = &self.players {
             let names = if online.is_empty() {

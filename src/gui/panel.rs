@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, TextEdit, Ui};
 
 use crate::core::{
-    list_mod_entries, read_properties, render_sparkline, CompanionClient, CoreEvent, ModEntry,
+    list_mod_entries, read_properties, render_tps_sparkline, CompanionClient, CoreEvent, ModEntry,
     ServerControl, ServerInfo, ServerSpec, TickHistory, Usage, STOP_TIMEOUT,
 };
 
@@ -301,7 +301,7 @@ impl ServerPanel {
     }
 
     pub fn tps_trend(&self) -> String {
-        render_sparkline(&self.ticks.tps(), 0.0, 20.0)
+        render_tps_sparkline(&self.ticks.tps())
     }
 
     pub fn apply_completion(&mut self, request_id: u64, suggestions: Vec<String>) {
