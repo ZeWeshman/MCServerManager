@@ -15,3 +15,10 @@ rustc-ice-*.txt
 
 # Local push tooling
 .push-manifest
+
+# Minecraft companion Gradle outputs and local development servers
+/companion/.gradle/
+/companion/**/.gradle/
+/companion/**/build/
+/companion/**/run/
+/companion/**/runs/
