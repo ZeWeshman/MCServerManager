@@ -56,7 +56,8 @@ impl ServerType {
     }
 }
 
-pub const CONFIG_FILE_NAME: &str = "server_manager_gui_config.json";
+pub const CONFIG_FILE_NAME: &str = "mcservermanager.json";
+pub const LEGACY_CONFIG_FILE_NAME: &str = "server_manager_gui_config.json";
 
 fn default_base_dir() -> String {
     ".".to_string()
@@ -230,8 +231,9 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Where the config lives. Precedence: explicit path, `$MCMANAGER_CONFIG`,
-/// an existing file in the current directory, an existing file next to the
-/// executable, and finally "create one in the current directory".
+/// an existing new or legacy config in the current directory, an existing
+/// new or legacy config next to the executable, and finally a new config in
+/// the current directory. Legacy files are migrated by `load_config`.
 pub fn resolve_config_path(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(path) = explicit {
         return path;
@@ -240,15 +242,19 @@ pub fn resolve_config_path(explicit: Option<PathBuf>) -> PathBuf {
         return PathBuf::from(path);
     }
     let in_cwd = PathBuf::from(CONFIG_FILE_NAME);
-    if in_cwd.is_file() {
+    let legacy_in_cwd = PathBuf::from(LEGACY_CONFIG_FILE_NAME);
+    if in_cwd.is_file() || legacy_in_cwd.is_file() {
         return in_cwd;
     }
-    if let Some(next_to_exe) = std::env::current_exe()
+    if let Some(exe_dir) = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(CONFIG_FILE_NAME)))
-        .filter(|p| p.is_file())
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
     {
-        return next_to_exe;
+        let next_to_exe = exe_dir.join(CONFIG_FILE_NAME);
+        let legacy_next_to_exe = exe_dir.join(LEGACY_CONFIG_FILE_NAME);
+        if next_to_exe.is_file() || legacy_next_to_exe.is_file() {
+            return next_to_exe;
+        }
     }
     in_cwd
 }
@@ -263,6 +269,26 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
             serde_json::from_str(&text).map_err(|e| ConfigError::Parse(path.to_path_buf(), e))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Migrate the old GUI-named config in place: preserve its contents,
+            // write the new filename, and leave the legacy file untouched as a
+            // safety net. Explicit/custom config paths are not redirected.
+            if path
+                .file_name()
+                .is_some_and(|name| name == CONFIG_FILE_NAME)
+            {
+                let legacy_path = path.with_file_name(LEGACY_CONFIG_FILE_NAME);
+                match fs::read_to_string(&legacy_path) {
+                    Ok(text) => {
+                        let cfg: Config = serde_json::from_str(&text)
+                            .map_err(|e| ConfigError::Parse(legacy_path.clone(), e))?;
+                        save_config(path, &cfg)
+                            .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+                        return Ok(cfg);
+                    }
+                    Err(legacy_err) if legacy_err.kind() == io::ErrorKind::NotFound => {}
+                    Err(legacy_err) => return Err(ConfigError::Io(legacy_path, legacy_err)),
+                }
+            }
             let cfg = Config::default();
             save_config(path, &cfg).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
             Ok(cfg)
@@ -422,6 +448,36 @@ mod tests {
         let specs = servers_from_config(&cfg);
         assert_eq!(specs.len(), 1);
         assert!(specs[0].use_conpty);
+    }
+
+    #[test]
+    fn migrates_legacy_config_to_new_name_without_removing_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join(LEGACY_CONFIG_FILE_NAME);
+        let new_path = dir.path().join(CONFIG_FILE_NAME);
+        let original = r#"{ "base_dir": "/servers", "servers": [], "custom": {"keep": true} }"#;
+        fs::write(&old_path, original).unwrap();
+
+        let cfg = load_config(&new_path).unwrap();
+        assert_eq!(cfg.base_dir, "/servers");
+        assert_eq!(cfg.extra["custom"]["keep"], true);
+        assert!(new_path.is_file());
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), original);
+        assert_eq!(load_config(&new_path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn invalid_legacy_config_is_not_replaced_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join(LEGACY_CONFIG_FILE_NAME);
+        let new_path = dir.path().join(CONFIG_FILE_NAME);
+        fs::write(&old_path, "{ broken").unwrap();
+        assert!(matches!(
+            load_config(&new_path),
+            Err(ConfigError::Parse(..))
+        ));
+        assert!(!new_path.exists());
+        assert_eq!(fs::read_to_string(old_path).unwrap(), "{ broken");
     }
 
     #[test]

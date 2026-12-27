@@ -71,14 +71,14 @@ On Windows, use the corresponding `.exe` files. The GUI feature is optional so t
 
 ## Configuration
 
-MCServerManager uses a JSON configuration file named `server_manager_gui_config.json` by default. It looks for the file in this order:
+MCServerManager uses `mcservermanager.json` by default. It looks for the file in this order:
 
 1. A path passed with `--config` / `-c`
 2. The path in the `MCMANAGER_CONFIG` environment variable
-3. `server_manager_gui_config.json` in the current working directory
-4. `server_manager_gui_config.json` next to the executable
+3. `mcservermanager.json` in the current working directory
+4. `mcservermanager.json` next to the executable
 
-If no file exists, a default configuration is created. You can also pass a custom path:
+For upgrades, if the new filename is not present, MCServerManager checks for the previous `server_manager_gui_config.json` in the same location. When found, it loads that configuration and writes `mcservermanager.json` with the same settings. The old file is left untouched as a backup. If neither filename exists, a default configuration is created. You can also pass a custom path:
 
 ```sh
 mcmanager-tui --config /path/to/config.json

@@ -17,7 +17,7 @@ mod app {
 
     OPTIONS:
         -c, --config <path>   Config file (default: $MCMANAGER_CONFIG, then
-                              ./server_manager_gui_config.json, then next to
+                              ./mcservermanager.json (legacy name migrated), then next to
                               the executable; created if missing)
         --connect <ws-url>    Connect to an existing mcmanager-net backend
         --local               Run a standalone backend in this process

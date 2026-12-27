@@ -9,6 +9,7 @@ rustc-ice-*.txt
 .idea/
 
 # Local configuration and logs
+/mcservermanager.json
 /server_manager_gui_config.json
 *.log
 .DS_Store
