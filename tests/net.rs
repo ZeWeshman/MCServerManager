@@ -490,6 +490,14 @@ fn two_frontends_share_server_state_events_and_config_updates() {
         first_saw_log && second_saw_log,
         "both remote managers should receive the same log"
     );
+    // The readiness log and status update are delivered as separate events;
+    // allow both remote managers to consume the status event before asserting.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline
+        && !(first.info("ALPHA").unwrap().ready && second.info("ALPHA").unwrap().ready)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(first.info("ALPHA").unwrap().ready);
     assert!(second.info("ALPHA").unwrap().ready);
 
