@@ -4,7 +4,8 @@ A cross-platform Minecraft server manager with graphical, terminal, command-line
 
 ## Features
 
-- **Multiple server profiles** — configure each server's launch command, working directory, display colour, stop command, and readiness pattern.
+- **Multiple server profiles** — configure each server's launch command, working directory, display colour, stop command, readiness pattern, and server type.
+- **Server type detection** — automatically identify regular servers, proxies, Horizon instances, and bare processes, or choose a type manually.
 - **Live console** — view server output and send commands.
 - **Process control** — start, stop, restart, and force-stop servers, with graceful shutdown handling.
 - **Server tools** — browse and edit `server.properties`, manage mods and plugins, and inspect crash reports.
@@ -99,7 +100,23 @@ A minimal server entry looks like this:
 }
 ```
 
-`command` is an argument array, not a shell command string. `cwd` is the working directory used to launch that server. Additional optional settings include `color` and `ready_pattern`. The application can create and edit server entries through its management interface as well.
+`command` is an argument array, not a shell command string. `cwd` is the working directory used to launch that server. Additional optional settings include `color`, `ready_pattern`, and `type`. The application can create and edit server entries through its management interface as well.
+
+### Server types
+
+Each server entry can specify a `type`:
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | Detect the type automatically when the server starts. This is also used when `type` is omitted. |
+| `server` | A regular server process, using the configured readiness pattern and console handling. |
+| `proxy` | A proxy such as Velocity, BungeeCord, or Waterfall. |
+| `horizon` | A Horizon server, using Horizon's API for status, logs, commands, and lifecycle operations. |
+| `bare` | A process without a readiness marker or console input. It is stopped by terminating its process tree. |
+
+For example, set `"type": "proxy"` in a server entry to override automatic detection. You can also choose the type when creating or editing a server in the GUI or TUI.
+
+Automatic detection checks for Horizon indicators (`.horizon/` or the `horizon-server` executable), then proxy configuration (`velocity.toml` or a BungeeCord/Waterfall proxy `config.yml`). If neither is found, the first startup output identifies a regular server. If the process produces no output and is still running after 60 seconds, it is classified as `bare`. Detection is performed on startup, and a manually selected type always takes precedence.
 
 ### Network frontend
 
