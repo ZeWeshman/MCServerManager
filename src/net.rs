@@ -487,6 +487,7 @@ impl NetworkFrontend {
                     "color": spec.color,
                     "stop_command": spec.stop_command,
                     "ready_pattern": spec.ready_pattern,
+                    "type": spec.server_type,
                     "use_conpty": spec.use_conpty,
                     "status": self.status_of(&name),
                     "running": info.running,

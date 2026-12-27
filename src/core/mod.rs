@@ -7,7 +7,9 @@ pub mod companion;
 pub mod config;
 pub mod crash;
 pub mod events;
+pub mod folder;
 pub mod history;
+pub mod horizon;
 pub mod mods;
 pub mod notify;
 pub mod playit;
@@ -22,11 +24,13 @@ pub use backend::Backend;
 pub use companion::{CompanionClient, CompletionBroker};
 pub use config::{
     load_config, resolve_config_path, save_config, servers_from_config, Config, ConfigError,
-    ServerEntry, CONFIG_FILE_NAME,
+    ServerEntry, ServerType, CONFIG_FILE_NAME,
 };
 pub use crash::find_latest_crash_report;
 pub use events::CoreEvent;
+pub use folder::{open_or_copy_server_folder, FolderAction};
 pub use history::TickHistory;
+pub use horizon::HorizonClient;
 pub use mods::{
     has_folder as has_mod_folder, list_entries as list_mod_entries,
     toggle_entry as toggle_mod_entry, ModEntry,

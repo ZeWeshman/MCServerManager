@@ -366,10 +366,17 @@ impl GuiApp {
                 }),
                 PanelEvent::OpenFolder(path) => {
                     if !self.server_paths_local {
-                        self.dialogs.push(Dialog::Message {
-                            title: "Server folder is on the remote host".into(),
-                            text: "Opening a remote server folder in this computer's file manager is not supported yet.".into(),
-                        });
+                        match crate::core::open_or_copy_server_folder(&path, false) {
+                            Ok(crate::core::FolderAction::CopiedPath) => self.dialogs.push(Dialog::Message {
+                                title: "Remote server path copied".into(),
+                                text: format!("The path exists on the remote backend, not this computer:\n{}", path.display()),
+                            }),
+                            Ok(crate::core::FolderAction::OpenedTmuxPane) => unreachable!("remote paths are never opened in local tmux"),
+                            Err(error) => self.dialogs.push(Dialog::Message {
+                                title: "Couldn't copy remote server path".into(),
+                                text: format!("{error}\n\nRemote path: {}", path.display()),
+                            }),
+                        }
                     } else if let Err(error) = open_server_folder(&path) {
                         self.dialogs.push(Dialog::Message {
                             title: "Couldn't open server folder".into(),
@@ -814,6 +821,7 @@ impl GuiApp {
                 entry.cwd = cwd;
                 entry.stop_command = Some(stop);
                 entry.color = Some(color);
+                entry.server_type = edit.server_type;
             }
             None => self.cfg.servers.push(ServerEntry {
                 name,
@@ -822,6 +830,7 @@ impl GuiApp {
                 color: Some(color),
                 stop_command: Some(stop),
                 ready_pattern: None,
+                server_type: edit.server_type,
                 extra: serde_json::Map::new(),
             }),
         }

@@ -34,12 +34,13 @@ pub struct ValueEditModal {
     pub col: usize,
 }
 
-pub const SERVER_FIELD_LABELS: [&str; 5] = [
+pub const SERVER_FIELD_LABELS: [&str; 6] = [
     "Name",
     "Command (space separated)",
     "Directory (relative to base dir)",
     "Stop command",
     "Color (#RRGGBB)",
+    "Type (auto/bare/horizon/server/proxy)",
 ];
 
 pub struct ServerEditModal {
@@ -59,6 +60,7 @@ impl ServerEditModal {
                 LineInput::with_value("", ""),
                 LineInput::with_value("", "stop"),
                 LineInput::with_value("", "#5599FF"),
+                LineInput::with_value("", "auto"),
             ],
             focus: 0,
         }
@@ -73,6 +75,7 @@ impl ServerEditModal {
                 LineInput::with_value("", &entry.cwd),
                 LineInput::with_value("", entry.stop_command.as_deref().unwrap_or("stop")),
                 LineInput::with_value("", entry.color.as_deref().unwrap_or("#DDDDDD")),
+                LineInput::with_value("", entry.server_type.label()),
             ],
             focus: 0,
         }

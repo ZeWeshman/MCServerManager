@@ -14,6 +14,48 @@ use serde_json::{Map, Value};
 
 use super::process::{ServerSpec, DEFAULT_READY_PATTERN};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerType {
+    #[default]
+    Auto,
+    Bare,
+    Horizon,
+    Server,
+    Proxy,
+}
+
+impl ServerType {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Bare,
+        Self::Horizon,
+        Self::Server,
+        Self::Proxy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Bare => "Bare",
+            Self::Horizon => "Horizon",
+            Self::Server => "Server",
+            Self::Proxy => "Proxy",
+        }
+    }
+
+    pub fn parse_label(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "bare" => Some(Self::Bare),
+            "horizon" => Some(Self::Horizon),
+            "server" => Some(Self::Server),
+            "proxy" => Some(Self::Proxy),
+            _ => None,
+        }
+    }
+}
+
 pub const CONFIG_FILE_NAME: &str = "server_manager_gui_config.json";
 
 fn default_base_dir() -> String {
@@ -94,8 +136,14 @@ pub struct ServerEntry {
     pub stop_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_pattern: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "is_auto_server_type")]
+    pub server_type: ServerType,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn is_auto_server_type(value: &ServerType) -> bool {
+    *value == ServerType::Auto
 }
 
 impl ServerEntry {
@@ -107,6 +155,7 @@ impl ServerEntry {
             color: None,
             stop_command: None,
             ready_pattern: None,
+            server_type: ServerType::Auto,
             extra: Map::new(),
         }
     }
@@ -251,6 +300,7 @@ pub fn servers_from_config(cfg: &Config) -> Vec<ServerSpec> {
                     .ready_pattern
                     .clone()
                     .unwrap_or_else(|| DEFAULT_READY_PATTERN.to_string()),
+                server_type: entry.server_type,
                 use_conpty: cfg.windows.use_conpty,
             }
         })
@@ -289,6 +339,27 @@ mod tests {
     }
 
     #[test]
+    fn server_type_defaults_to_auto_and_persists_explicit_overrides() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{ "base_dir": ".", "servers": [
+                { "name": "OLD", "command": ["java"], "cwd": "old" },
+                { "name": "PROXY", "command": ["java"], "cwd": "proxy", "type": "proxy" }
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.servers[0].server_type, ServerType::Auto);
+        assert_eq!(cfg.servers[1].server_type, ServerType::Proxy);
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert!(value["servers"][0].get("type").is_none());
+        assert_eq!(value["servers"][1]["type"], "proxy");
+        cfg.servers[0].server_type = ServerType::Bare;
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["servers"][0]["type"],
+            "bare"
+        );
+    }
+
+    #[test]
     fn network_backend_defaults_to_loopback_only() {
         assert_eq!(Config::default().network.host, "127.0.0.1");
     }
@@ -314,6 +385,7 @@ mod tests {
         assert_eq!(Path::new(&specs[1].cwd), absolute_cwd.as_path());
         assert_eq!(specs[0].stop_command, "stop");
         assert_eq!(specs[0].ready_pattern, DEFAULT_READY_PATTERN);
+        assert_eq!(specs[0].server_type, ServerType::Auto);
     }
 
     #[test]

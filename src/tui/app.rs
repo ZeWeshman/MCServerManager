@@ -18,7 +18,8 @@ use serde_json::json;
 
 use crate::core::{
     find_latest_crash_report, notify, save_config, servers_from_config, Config, CoreEvent,
-    PlayitManager, ServerControl, ServerEntry, ServerManager, STOP_ALL_TIMEOUT, STOP_TIMEOUT,
+    PlayitManager, ServerControl, ServerEntry, ServerManager, ServerType, STOP_ALL_TIMEOUT,
+    STOP_TIMEOUT,
 };
 
 use super::action::{contains, Action, Hit, Section, WheelTarget};
@@ -60,6 +61,8 @@ pub struct App {
     pub hits: Vec<Hit>,
     pub wheel: Vec<(Rect, WheelTarget)>,
     pub cursor: Option<Position>,
+    /// Current pointer position, used by the renderer for hover feedback.
+    pub hover: Option<Position>,
     pub modal_hit_start: usize,
     last_click: Option<(Instant, u16, u16)>,
 }
@@ -151,6 +154,7 @@ impl App {
             hits: Vec::new(),
             wheel: Vec::new(),
             cursor: None,
+            hover: None,
             modal_hit_start: 0,
             last_click: None,
         };
@@ -449,6 +453,7 @@ impl App {
             KeyCode::F(7) => Some(Action::Restart),
             KeyCode::F(8) => Some(Action::McReload),
             KeyCode::F(9) => Some(Action::Kill),
+            KeyCode::Char('o') if ctrl => Some(Action::OpenFolder),
             KeyCode::F(3) => Some(Action::FocusSearch),
             KeyCode::Char('f') if ctrl => Some(Action::FocusSearch),
             KeyCode::Char('e') if ctrl => Some(Action::ShowCrashReport),
@@ -510,6 +515,12 @@ impl App {
     pub fn on_mouse(&mut self, event: MouseEvent) {
         self.dirty = true;
         match event.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                let position = Position::new(event.column, event.row);
+                if self.hover != Some(position) {
+                    self.hover = Some(position);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let first = if self.modals.is_empty() {
                     0
@@ -671,6 +682,23 @@ impl App {
                 }
             }
             Action::ShowCrashReport => self.show_crash_report(),
+            Action::OpenFolder => {
+                let local = self
+                    .remote_client
+                    .as_ref()
+                    .is_none_or(|client| client.is_local_backend());
+                if let Some(pane) = self.active_pane() {
+                    match crate::core::open_or_copy_server_folder(pane.cwd(), local) {
+                        Ok(crate::core::FolderAction::OpenedTmuxPane) => {
+                            self.toasts.info("Opened server folder in a new tmux pane")
+                        }
+                        Ok(crate::core::FolderAction::CopiedPath) => {
+                            self.toasts.info("Server folder path copied to clipboard")
+                        }
+                        Err(error) => self.toasts.error(error),
+                    }
+                }
+            }
             Action::FocusSearch => {
                 self.broadcast_focus = false;
                 if let Some(pane) = self.active_pane() {
@@ -1063,7 +1091,15 @@ impl App {
         let color = Some(s.fields[4].value().trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "#DDDDDD".into());
+        let server_type = ServerType::parse_label(&s.fields[5].value());
         let index = s.index;
+
+        if server_type.is_none() {
+            self.toasts
+                .error("Type must be auto, bare, horizon, server or proxy.");
+            return;
+        }
+        let server_type = server_type.unwrap();
 
         if name.is_empty() || command.is_empty() || cwd.is_empty() {
             self.toasts
@@ -1089,6 +1125,7 @@ impl App {
                 entry.cwd = cwd;
                 entry.stop_command = Some(stop);
                 entry.color = Some(color);
+                entry.server_type = server_type;
                 i
             }
             None => {
@@ -1099,6 +1136,7 @@ impl App {
                     color: Some(color),
                     stop_command: Some(stop),
                     ready_pattern: None,
+                    server_type,
                     extra: serde_json::Map::new(),
                 });
                 self.cfg.servers.len() - 1

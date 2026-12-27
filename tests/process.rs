@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
-use mcmanager::core::{CoreEvent, ServerManager, ServerSpec};
+use mcmanager::core::{CoreEvent, ServerManager, ServerSpec, ServerType};
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
 
@@ -92,6 +92,32 @@ done"#,
         "a requested stop is not a crash"
     );
     assert!(!manager.any_running());
+}
+
+#[test]
+fn bare_processes_ignore_readiness_and_stop_without_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    script(dir.path(), "echo 'Done (0.1s)!'\nsleep 30");
+    let (tx, rx) = channel();
+    let manager = ServerManager::new(tx);
+    let mut spec = ServerSpec::new("T", &["bash", "./run.sh"], dir.path().to_str().unwrap());
+    spec.server_type = ServerType::Bare;
+    manager.load(vec![spec]);
+
+    manager.start("T");
+    collect_until(&rx, |event| is_log(event, "Done (0.1s)"));
+    assert!(
+        !manager.info("T").unwrap().ready,
+        "Bare must never become ready"
+    );
+
+    manager.send("T", "stop");
+    collect_until(&rx, |event| is_log(event, "Bare processes do not accept"));
+    manager.stop("T", Duration::from_secs(2));
+    assert!(
+        !manager.any_running(),
+        "Bare stop must kill the process tree"
+    );
 }
 
 #[test]

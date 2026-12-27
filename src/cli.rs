@@ -72,11 +72,29 @@ pub const ALL_KEY: &str = "a";
 pub const PLAYIT_ACTIONS: [&str; 7] = [
     "attach", "detach", "open", "restart", "start", "status", "stop",
 ];
-const TOP_LEVEL: [&str; 10] = [
-    "help", "kill", "mods", "playit", "plugins", "props", "r", "start", "stats", "stop",
+const TOP_LEVEL: [&str; 11] = [
+    "help",
+    "kill",
+    "mods",
+    "open-folder",
+    "playit",
+    "plugins",
+    "props",
+    "r",
+    "start",
+    "stats",
+    "stop",
 ];
-const SERVER_ARG_COMMANDS: [&str; 8] = [
-    "start", "stop", "kill", "r", "props", "mods", "plugins", "stats",
+const SERVER_ARG_COMMANDS: [&str; 9] = [
+    "start",
+    "stop",
+    "kill",
+    "r",
+    "props",
+    "mods",
+    "plugins",
+    "stats",
+    "open-folder",
 ];
 
 fn info_tag() -> String {
@@ -174,6 +192,7 @@ pub enum Cmd {
     Mods(Option<String>),
     Plugins(Option<String>),
     Stats(Option<String>),
+    OpenFolder(String),
     Broadcast(String),
     /// Raw text for one server's console.
     Send {
@@ -449,6 +468,12 @@ impl CliApp {
         if let Some(rest) = cmd.strip_prefix("kill ") {
             return Cmd::Kill(rest.trim().to_string());
         }
+        if let Some(rest) = cmd
+            .strip_prefix("open-folder ")
+            .or_else(|| cmd.strip_prefix("openfolder "))
+        {
+            return Cmd::OpenFolder(rest.trim().to_string());
+        }
         if let Some(rest) = cmd.strip_prefix("playit ") {
             let action = rest.trim();
             return if PLAYIT_ACTIONS.contains(&action) {
@@ -536,6 +561,7 @@ impl CliApp {
         cmds.push("mods <server> [name] [on|off]".into());
         cmds.push("plugins <server> [name] [on|off]".into());
         cmds.push("stats <server> -> live MSPT/TPS/players (needs the companion mod)".into());
+        cmds.push("open-folder <server> -> open in tmux or copy path".into());
         cmds.push(format!("playit <{}>", PLAYIT_ACTIONS.join("|")));
         cmds.push("stop -> stop everything and exit".into());
         cmds.push("stop <server|playit>".into());
@@ -573,6 +599,28 @@ impl CliApp {
             Cmd::Mods(payload) => self.mods_command("mods", payload.as_deref()),
             Cmd::Plugins(payload) => self.mods_command("plugins", payload.as_deref()),
             Cmd::Stats(payload) => self.stats_command(payload.as_deref()),
+            Cmd::OpenFolder(name) => {
+                if let Some(spec) = self.manager.spec(&name) {
+                    let local = self
+                        .remote_client
+                        .as_ref()
+                        .is_none_or(|client| client.is_local_backend());
+                    match crate::core::open_or_copy_server_folder(
+                        std::path::Path::new(&spec.cwd),
+                        local,
+                    ) {
+                        Ok(crate::core::FolderAction::OpenedTmuxPane) => {
+                            self.say(format!("Opened {} in a new tmux pane", spec.cwd))
+                        }
+                        Ok(crate::core::FolderAction::CopiedPath) => {
+                            self.say(format!("Copied server path: {}", spec.cwd))
+                        }
+                        Err(error) => self.say(error),
+                    }
+                } else {
+                    self.say(format!("Unknown server: {name:?}"));
+                }
+            }
             Cmd::Broadcast(text) => {
                 for name in self.manager.names() {
                     self.manager.send(&name, &text);
@@ -1205,3 +1253,18 @@ impl Hinter for CliHelper {
 impl Highlighter for CliHelper {}
 impl Validator for CliHelper {}
 impl Helper for CliHelper {}
+
+#[cfg(test)]
+mod folder_command_tests {
+    use super::{CliApp, Cmd, Output};
+    use crate::core::Config;
+
+    #[test]
+    fn parses_open_folder_with_server_names_containing_spaces() {
+        let (app, _events) = CliApp::new(&Config::default(), Output::capture());
+        assert_eq!(
+            app.parse_command("open-folder Survival Server"),
+            Cmd::OpenFolder("Survival Server".into())
+        );
+    }
+}

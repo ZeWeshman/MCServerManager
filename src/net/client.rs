@@ -32,6 +32,7 @@ pub struct NetworkClient {
     events: Mutex<Receiver<Value>>,
     connected: Arc<AtomicBool>,
     request_counter: AtomicU64,
+    local_backend: bool,
 }
 
 #[derive(Clone)]
@@ -96,16 +97,6 @@ impl NetworkClient {
             "::" => "::1",
             value => value,
         };
-        if !matches!(
-            config.network.host.as_str(),
-            "127.0.0.1" | "localhost" | "::1"
-        ) && config.network.token.as_deref().is_none_or(str::is_empty)
-        {
-            return Err(
-                "refusing to auto-start a non-loopback backend without an authentication token"
-                    .into(),
-            );
-        }
         let authority = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {
@@ -189,6 +180,7 @@ impl NetworkClient {
         token: Option<&str>,
         backend_launch: Option<BackendLaunch>,
     ) -> Result<Self, String> {
+        let local_backend = backend_launch.is_some();
         let socket = connect_socket(url, token)?;
 
         let (command_tx, command_rx) = mpsc::channel();
@@ -217,6 +209,7 @@ impl NetworkClient {
             events: Mutex::new(event_rx),
             connected,
             request_counter: AtomicU64::new(1),
+            local_backend,
         })
     }
 
@@ -260,6 +253,11 @@ impl NetworkClient {
                 RecvTimeoutError::Timeout => "network request timed out".to_string(),
                 RecvTimeoutError::Disconnected => "network client is disconnected".to_string(),
             })?
+    }
+
+    /// Whether this frontend is connected to a backend managed on this machine.
+    pub fn is_local_backend(&self) -> bool {
+        self.local_backend
     }
 
     /// Subscribe to pushed events for the listed server names.

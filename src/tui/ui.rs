@@ -220,6 +220,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.wheel.extend(modal_wheel);
         app.cursor = modal_cursor;
     }
+    // Highlight the topmost clickable control beneath the pointer. Applying
+    // only a background style preserves semantic foreground colours (status
+    // indicators, shortcut keys, warnings, etc.).
+    let first = if modal_open { app.modal_hit_start } else { 0 };
+    if let Some(position) = app.hover {
+        if let Some(hit) = app
+            .hits
+            .iter()
+            .skip(first)
+            .rev()
+            .find(|hit| super::action::contains(hit.rect, position.x, position.y))
+        {
+            // Lift each cell's existing background slightly rather than
+            // applying a single highlight colour. This stays neutral and
+            // works even when the text is already bold or has semantic colors.
+            let buffer = frame.buffer_mut();
+            for y in hit.rect.y..hit.rect.bottom() {
+                for x in hit.rect.x..hit.rect.right() {
+                    if let Some(cell) = buffer.cell_mut((x, y)) {
+                        let bg = cell.bg;
+                        cell.set_bg(shade(bg, 12));
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(position) = app.cursor {
         frame.set_cursor_position(position);
     }
@@ -369,6 +396,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, active: usize, quitting: bool, ctx
             ("^F", "Search", Action::FocusSearch),
             ("F4", "Sections", Action::CycleSections),
             ("^T", "Broadcast", Action::FocusBroadcast),
+            ("^O", "Open folder", Action::OpenFolder),
         ]
     };
     let fixed = [
@@ -924,8 +952,11 @@ fn draw_props(
     );
 
     let visible = rows as usize;
+    // Treat the entire properties section (hint, table header, rows and
+    // buttons) as its scroll target. This is more forgiving than restricting
+    // wheel hit-testing to the data rows alone.
     ctx.wheel.push((
-        sub(area, area.x, y + 2, area.width, rows),
+        sub(area, area.x, y, area.width, rows + 3),
         WheelTarget::Props(visible),
     ));
     if props.row < props.scroll {
@@ -1025,8 +1056,10 @@ fn draw_mods(
         sub(area, area.x, y, area.width, 1),
     );
     let visible = rows as usize;
+    // Include the hint and reload row so scrolling anywhere in the section
+    // consistently targets this list.
     ctx.wheel.push((
-        sub(area, area.x, y + 1, area.width, rows),
+        sub(area, area.x, y, area.width, rows + 2),
         WheelTarget::Mods(section, visible),
     ));
     if list.cursor < list.scroll {
@@ -1135,7 +1168,7 @@ fn button_row(
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, ctx: &mut Ctx<'_>) {
-    let rows: [(&str, &str); 23] = [
+    let rows: [(&str, &str); 24] = [
         ("GLOBAL", ""),
         ("F1", "this help"),
         ("F2", "manage servers (add / edit / remove)"),
@@ -1148,6 +1181,7 @@ fn draw_help(frame: &mut Frame, area: Rect, ctx: &mut Ctx<'_>) {
         ("SERVER TAB", ""),
         ("F5 F6 F7", "start, stop, restart"),
         ("F8 / F9", "send /reload / force-kill (asks first)"),
+        ("Ctrl+O", "open server folder in tmux, or copy its path"),
         ("Enter, Tab, ↑↓", "send, complete (companion mod), history"),
         (
             "Ctrl+F or F3",
@@ -1287,12 +1321,12 @@ fn draw_value_edit(frame: &mut Frame, area: Rect, m: &ValueEditModal, ctx: &mut 
 }
 
 fn draw_server_edit(frame: &mut Frame, area: Rect, m: &ServerEditModal, ctx: &mut Ctx<'_>) {
-    let rect = centered(area, 70.min(area.width), 13.min(area.height));
+    let rect = centered(area, 70.min(area.width), 14.min(area.height));
     frame.render_widget(Clear, rect);
     let block = modal_block(m.title(), theme::PRIMARY);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let short = ["Name", "Command", "Directory", "Stop cmd", "Color"];
+    let short = ["Name", "Command", "Directory", "Stop cmd", "Color", "Type"];
     let label_w = 11u16;
     for (i, field) in m.fields.iter().enumerate() {
         let y = inner.y + 1 + i as u16;

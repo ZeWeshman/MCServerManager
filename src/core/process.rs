@@ -30,6 +30,7 @@ use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::{setsid, Pid};
 use regex::Regex;
 
+use super::config::ServerType;
 use super::events::CoreEvent;
 #[cfg(unix)]
 use super::resources::descendant_pids;
@@ -46,6 +47,7 @@ pub const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 const KILL_WAIT: Duration = Duration::from_secs(30);
 const READER_JOIN_WAIT: Duration = Duration::from_secs(2);
+const AUTO_BARE_SILENCE: Duration = Duration::from_secs(60);
 
 /// Everything the config says about one server.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,8 +58,57 @@ pub struct ServerSpec {
     pub color: String,
     pub stop_command: String,
     pub ready_pattern: String,
+    pub server_type: ServerType,
     /// Windows-only opt-in: use a ConPTY instead of plain pipes.
     pub use_conpty: bool,
+}
+
+fn has_bungee_proxy_config(cwd: &Path) -> bool {
+    ["config.yml", "config.yaml"].iter().any(|name| {
+        let Ok(text) = std::fs::read_to_string(cwd.join(name)) else {
+            return false;
+        };
+        let mut in_listeners = false;
+        let mut in_servers = false;
+        let mut listener_item = false;
+        let mut server_entry = false;
+        for line in text.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim_end();
+            if clean.trim().is_empty() {
+                continue;
+            }
+            let indent = clean.len() - clean.trim_start().len();
+            let value = clean.trim();
+            if indent == 0 && value.ends_with(':') && !value.starts_with('-') {
+                in_listeners = value == "listeners:";
+                in_servers = value == "servers:";
+            } else if in_listeners && value.starts_with('-') {
+                listener_item = true;
+            } else if in_servers && indent > 0 && value.ends_with(':') {
+                server_entry = true;
+            }
+        }
+        listener_item && server_entry
+    })
+}
+
+pub fn detect_server_type(spec: &ServerSpec) -> ServerType {
+    if spec.server_type != ServerType::Auto {
+        return spec.server_type;
+    }
+    let cwd = Path::new(&spec.cwd);
+    if spec.command.first().is_some_and(|program| {
+        Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == "horizon-server")
+    }) || cwd.join(".horizon").is_dir()
+    {
+        ServerType::Horizon
+    } else if cwd.join("velocity.toml").is_file() || has_bungee_proxy_config(cwd) {
+        ServerType::Proxy
+    } else {
+        ServerType::Auto
+    }
 }
 
 impl ServerSpec {
@@ -69,6 +120,7 @@ impl ServerSpec {
             color: "#DDDDDD".to_string(),
             stop_command: "stop".to_string(),
             ready_pattern: DEFAULT_READY_PATTERN.to_string(),
+            server_type: ServerType::Auto,
             use_conpty: false,
         }
     }
@@ -132,6 +184,7 @@ struct Run {
     killed: AtomicBool,
     ready: AtomicBool,
     reader_done: AtomicBool,
+    output_seen: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -195,11 +248,13 @@ struct ServerState {
 pub struct Server {
     pub spec: ServerSpec,
     ready_re: Regex,
+    effective_type: Mutex<ServerType>,
     state: Mutex<ServerState>,
 }
 
 impl Server {
     fn new(spec: ServerSpec) -> (Self, Option<String>) {
+        let effective_type = detect_server_type(&spec);
         let (ready_re, warning) = match Regex::new(&spec.ready_pattern) {
             Ok(re) => (re, None),
             Err(err) => (
@@ -213,6 +268,7 @@ impl Server {
             Self {
                 spec,
                 ready_re,
+                effective_type: Mutex::new(effective_type),
                 state: Mutex::new(ServerState::default()),
             },
             warning,
@@ -405,6 +461,26 @@ impl ServerManager {
             previous.wait_reader_done(READER_JOIN_WAIT);
             self.apply_pending_changes(&server);
         }
+        if let Some(run) = server.running_run() {
+            if *lock(&server.effective_type) == ServerType::Horizon
+                && super::horizon::has_endpoint(Path::new(&server.spec.cwd))
+            {
+                match super::horizon::HorizonClient::start_server_from_dir(Path::new(
+                    &server.spec.cwd,
+                )) {
+                    Ok(true) => {
+                        run.ready.store(false, Ordering::SeqCst);
+                        self.log(name, "[starting Horizon game...]");
+                        self.status(name);
+                    }
+                    Ok(false) => self.log(name, "[already running or starting]"),
+                    Err(error) => self.log(name, format!("[Horizon start failed: {error}]")),
+                }
+            } else {
+                self.log(name, "[already running]");
+            }
+            return;
+        }
         let mut state = lock(&server.state);
         if state.run.as_ref().is_some_and(|r| r.poll_exit().is_none()) {
             drop(state);
@@ -442,11 +518,40 @@ impl ServerManager {
             self.log(name, format!("[failed to start reader thread: {err}]"));
             run.reader_done.store(true, Ordering::SeqCst);
         }
+        if server.spec.server_type == ServerType::Auto
+            && *lock(&server.effective_type) == ServerType::Auto
+        {
+            let manager = self.clone();
+            let watched_server = server.clone();
+            let watched_run = run.clone();
+            let _ = thread::Builder::new()
+                .name(format!("detect-{name}"))
+                .spawn(move || {
+                    thread::sleep(AUTO_BARE_SILENCE);
+                    if watched_run.poll_exit().is_none()
+                        && !watched_run.output_seen.load(Ordering::SeqCst)
+                    {
+                        let mut kind = lock(&watched_server.effective_type);
+                        if *kind == ServerType::Auto {
+                            *kind = ServerType::Bare;
+                            drop(kind);
+                            manager.log(
+                                &watched_server.spec.name,
+                                "[auto-detected Bare: no startup output after 60 seconds]",
+                            );
+                            manager.status(&watched_server.spec.name);
+                        }
+                    }
+                });
+        }
         self.status(name);
     }
 
     fn reader_loop(&self, server: &Arc<Server>, run: &Arc<Run>, mut reader: Box<dyn Read + Send>) {
         let name = server.spec.name.as_str();
+        // Horizon logs are polled from its authenticated API. Its supervisor
+        // stdout contains the same game log lines, so avoid emitting both.
+        let horizon_logs = *lock(&server.effective_type) == ServerType::Horizon;
         let mut pending: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -457,20 +562,30 @@ impl ServerManager {
                 // EIO is how a pty master reports "the slave side is gone".
                 Err(_) => break,
             };
+            run.output_seen.store(true, Ordering::SeqCst);
+            {
+                let mut kind = lock(&server.effective_type);
+                if *kind == ServerType::Auto {
+                    *kind = ServerType::Server;
+                }
+            }
             pending.extend_from_slice(&chunk[..n]);
             while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                 let text = decode_line(&line_bytes[..line_bytes.len() - 1]);
-                let is_ready_line =
-                    !run.ready.load(Ordering::SeqCst) && server.ready_re.is_match(&text);
-                self.log(name, text);
+                let is_ready_line = *lock(&server.effective_type) != ServerType::Bare
+                    && !run.ready.load(Ordering::SeqCst)
+                    && server.ready_re.is_match(&text);
+                if !horizon_logs {
+                    self.log(name, text);
+                }
                 if is_ready_line {
                     run.ready.store(true, Ordering::SeqCst);
                     self.status(name);
                 }
             }
         }
-        if !pending.is_empty() {
+        if !pending.is_empty() && !horizon_logs {
             self.log(name, decode_line(&pending));
         }
 
@@ -661,7 +776,26 @@ impl ServerManager {
     }
 
     pub fn send(&self, name: &str, text: &str) {
-        let Some(run) = self.get(name).and_then(|s| s.running_run()) else {
+        let Some(server) = self.get(name) else {
+            self.log(name, "[unknown server]");
+            return;
+        };
+        if *lock(&server.effective_type) == ServerType::Horizon
+            && super::horizon::has_endpoint(Path::new(&server.spec.cwd))
+        {
+            if let Err(error) = super::horizon::HorizonClient::send_command_from_dir(
+                Path::new(&server.spec.cwd),
+                text,
+            ) {
+                self.log(name, format!("[Horizon command failed: {error}]"));
+            }
+            return;
+        }
+        if *lock(&server.effective_type) == ServerType::Bare {
+            self.log(name, "[Bare processes do not accept console commands]");
+            return;
+        }
+        let Some(run) = server.running_run() else {
             self.log(name, "[not responding]");
             return;
         };
@@ -681,10 +815,28 @@ impl ServerManager {
             self.log(name, "[not running]");
             return;
         };
+        // Bare processes have no console command channel; terminate their tree.
+        if *lock(&server.effective_type) == ServerType::Bare {
+            self.kill(name);
+            return;
+        }
         run.expected_stop.store(true, Ordering::SeqCst);
         self.log(name, "[stopping...]");
-        if run.write_line(&server.spec.stop_command).is_err() {
-            self.log(name, "[not responding]");
+        let stopped_via_horizon = *lock(&server.effective_type) == ServerType::Horizon
+            && super::horizon::has_endpoint(Path::new(&server.spec.cwd));
+        let stop_result = if stopped_via_horizon {
+            super::horizon::HorizonClient::stop_server_from_dir(Path::new(&server.spec.cwd))
+        } else {
+            run.write_line(&server.spec.stop_command)
+                .map_err(|error| error.to_string())
+        };
+        if let Err(error) = stop_result {
+            self.log(name, format!("[stop request failed: {error}]"));
+            // A stale/unreachable API file should not prevent the traditional
+            // console stop from working as a fallback.
+            if stopped_via_horizon && run.write_line(&server.spec.stop_command).is_err() {
+                self.log(name, "[not responding]");
+            }
         }
         match run.wait_exit(Some(timeout)) {
             Some(_) => {
@@ -749,6 +901,26 @@ impl ServerManager {
 
     pub fn restart(&self, name: &str) {
         let Some(server) = self.get(name) else { return };
+        if let Some(run) = server.running_run() {
+            if *lock(&server.effective_type) == ServerType::Horizon
+                && super::horizon::has_endpoint(Path::new(&server.spec.cwd))
+            {
+                match super::horizon::HorizonClient::restart_server_from_dir(Path::new(
+                    &server.spec.cwd,
+                )) {
+                    Ok(true) => {
+                        run.ready.store(false, Ordering::SeqCst);
+                        self.log(name, "[restarting Horizon game...]");
+                        self.status(name);
+                    }
+                    Ok(false) => self.log(name, "[Horizon game is already transitioning]"),
+                    Err(error) => {
+                        self.log(name, format!("[Horizon restart failed: {error}]"));
+                    }
+                }
+                return;
+            }
+        }
         if server.is_running() {
             self.stop(name, STOP_TIMEOUT);
         }
@@ -770,8 +942,22 @@ impl ServerManager {
         let all = self.all_servers();
         for server in &all {
             if let Some(run) = server.running_run() {
+                if *lock(&server.effective_type) == ServerType::Bare {
+                    self.kill(&server.spec.name);
+                    continue;
+                }
                 run.expected_stop.store(true, Ordering::SeqCst);
-                let _ = run.write_line(&server.spec.stop_command);
+                let stopped_via_horizon = *lock(&server.effective_type) == ServerType::Horizon
+                    && super::horizon::has_endpoint(Path::new(&server.spec.cwd));
+                let result = if stopped_via_horizon {
+                    super::horizon::HorizonClient::stop_server_from_dir(Path::new(&server.spec.cwd))
+                } else {
+                    run.write_line(&server.spec.stop_command)
+                        .map_err(|error| error.to_string())
+                };
+                if result.is_err() && stopped_via_horizon {
+                    let _ = run.write_line(&server.spec.stop_command);
+                }
             }
         }
         for server in &all {
@@ -968,6 +1154,7 @@ fn spawn_server(spec: &ServerSpec) -> io::Result<(Arc<Run>, Box<dyn Read + Send>
         killed: AtomicBool::new(false),
         ready: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
+        output_seen: AtomicBool::new(false),
     });
     Ok((run, Box::new(reader), None))
 }
@@ -1029,6 +1216,7 @@ fn spawn_pipe_server(
         killed: AtomicBool::new(false),
         ready: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
+        output_seen: AtomicBool::new(false),
     });
     Ok((run, Box::new(reader)))
 }
@@ -1081,6 +1269,7 @@ fn spawn_conpty_server(
         killed: AtomicBool::new(false),
         ready: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
+        output_seen: AtomicBool::new(false),
     });
     Ok((run, reader))
 }
@@ -1138,5 +1327,39 @@ mod windows_conpty_tests {
             warning.is_none(),
             "ConPTY should be available on the Windows CI runner: {warning:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod server_type_tests {
+    use super::*;
+
+    #[test]
+    fn detects_velocity_and_bungee_waterfall_proxy_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = ServerSpec::new("proxy", &["java"], dir.path().to_str().unwrap());
+        std::fs::write(dir.path().join("velocity.toml"), "[servers]").unwrap();
+        assert_eq!(detect_server_type(&spec), ServerType::Proxy);
+        std::fs::remove_file(dir.path().join("velocity.toml")).unwrap();
+        std::fs::write(
+            dir.path().join("config.yml"),
+            "listeners:\n- query_port: 25577\nservers:\n  lobby:\n    address: localhost:25565\n",
+        )
+        .unwrap();
+        assert_eq!(detect_server_type(&spec), ServerType::Proxy);
+        std::fs::write(dir.path().join("config.yml"), "motd: hello\nservers: 2\n").unwrap();
+        assert_eq!(detect_server_type(&spec), ServerType::Auto);
+        spec.server_type = ServerType::Server;
+        assert_eq!(detect_server_type(&spec), ServerType::Server);
+    }
+
+    #[test]
+    fn detects_horizon_directory_and_explicit_bare() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = ServerSpec::new("test", &["java"], dir.path().to_str().unwrap());
+        std::fs::create_dir(dir.path().join(".horizon")).unwrap();
+        assert_eq!(detect_server_type(&spec), ServerType::Horizon);
+        spec.server_type = ServerType::Bare;
+        assert_eq!(detect_server_type(&spec), ServerType::Bare);
     }
 }

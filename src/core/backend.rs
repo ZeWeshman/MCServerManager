@@ -11,7 +11,8 @@ use std::thread;
 use super::util::lock;
 
 use super::{
-    CompanionClient, CompletionBroker, CoreEvent, PlayitManager, ServerManager, ServerSpec,
+    CompanionClient, CompletionBroker, CoreEvent, HorizonClient, PlayitManager, ServerManager,
+    ServerSpec,
 };
 
 /// Shared, UI-independent application services. Clone the `Arc<Backend>`
@@ -20,6 +21,7 @@ pub struct Backend {
     pub manager: ServerManager,
     pub playit: PlayitManager,
     companions: Mutex<HashMap<String, Arc<CompanionClient>>>,
+    horizons: Mutex<HashMap<String, HorizonClient>>,
     event_tx: Sender<CoreEvent>,
     broker: CompletionBroker,
     event_subscribers: Arc<Mutex<Vec<Sender<CoreEvent>>>>,
@@ -57,16 +59,26 @@ impl Backend {
         manager.start_resource_poller(std::time::Duration::from_secs(2));
 
         let mut companions = HashMap::new();
+        let mut horizons = HashMap::new();
         for spec in &specs {
-            let client = CompanionClient::new(&spec.name, PathBuf::from(&spec.cwd), tx.clone());
-            client.start();
-            companions.insert(spec.name.clone(), Arc::new(client));
+            let cwd = PathBuf::from(&spec.cwd);
+            if super::horizon::is_horizon_spec(spec) {
+                let horizon = HorizonClient::discover(&spec.name, cwd)
+                    .expect("watcher construction is infallible");
+                horizon.start(tx.clone());
+                horizons.insert(spec.name.clone(), horizon);
+            } else {
+                let companion = CompanionClient::new(&spec.name, cwd, tx.clone());
+                companion.start();
+                companions.insert(spec.name.clone(), Arc::new(companion));
+            }
         }
 
         Self {
             manager,
             playit: PlayitManager::new(tx.clone()),
             companions: Mutex::new(companions),
+            horizons: Mutex::new(horizons),
             event_tx: tx,
             broker: CompletionBroker::new(),
             event_subscribers,
@@ -86,6 +98,11 @@ impl Backend {
     /// are restarted against the new configured directories.
     pub fn replace_servers(&self, specs: Vec<ServerSpec>) {
         self.manager.load(specs.clone());
+        let mut horizons = lock(&self.horizons);
+        for client in horizons.values() {
+            client.stop();
+        }
+        horizons.clear();
         let mut companions = lock(&self.companions);
         for client in companions.values() {
             client.stop();
@@ -96,13 +113,18 @@ impl Backend {
             // that is still running; keep its companion pointed at that
             // process's directory until the next config reload after stop.
             let runtime_spec = self.manager.spec(&spec.name).unwrap_or(spec);
-            let client = CompanionClient::new(
-                &runtime_spec.name,
-                PathBuf::from(&runtime_spec.cwd),
-                self.event_tx.clone(),
-            );
-            client.start();
-            companions.insert(runtime_spec.name, Arc::new(client));
+            let cwd = PathBuf::from(&runtime_spec.cwd);
+            if super::horizon::is_horizon_spec(&runtime_spec) {
+                let horizon = HorizonClient::discover(&runtime_spec.name, cwd)
+                    .expect("watcher construction is infallible");
+                horizon.start(self.event_tx.clone());
+                horizons.insert(runtime_spec.name, horizon);
+            } else {
+                let companion =
+                    CompanionClient::new(&runtime_spec.name, cwd, self.event_tx.clone());
+                companion.start();
+                companions.insert(runtime_spec.name, Arc::new(companion));
+            }
         }
     }
 
@@ -125,6 +147,9 @@ impl Backend {
     /// decision for the application host.
     pub fn shutdown(&self) {
         self.manager.stop_resource_poller();
+        for client in lock(&self.horizons).values() {
+            client.stop();
+        }
         for client in lock(&self.companions).values() {
             client.stop();
         }

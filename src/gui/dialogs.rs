@@ -4,7 +4,7 @@
 use eframe::egui::{self, Color32, Context, RichText, ScrollArea, TextEdit, Ui};
 use egui_file_dialog::FileDialog;
 
-use crate::core::{Config, ServerEntry};
+use crate::core::{Config, ServerEntry, ServerType};
 
 use super::theme;
 
@@ -45,6 +45,7 @@ pub struct EditDialog {
     pub cwd: String,
     pub stop: String,
     pub color: String,
+    pub server_type: ServerType,
     pub picker: FileDialog,
     pub error: Option<String>,
 }
@@ -58,6 +59,7 @@ impl EditDialog {
             cwd: String::new(),
             stop: "stop".into(),
             color: "#5599FF".into(),
+            server_type: ServerType::Auto,
             picker: FileDialog::new(),
             error: None,
         }
@@ -71,6 +73,7 @@ impl EditDialog {
             cwd: entry.cwd.clone(),
             stop: entry.stop_command.clone().unwrap_or_else(|| "stop".into()),
             color: entry.color.clone().unwrap_or_else(|| "#DDDDDD".into()),
+            server_type: entry.server_type,
             picker: FileDialog::new(),
             error: None,
         }
@@ -311,6 +314,15 @@ pub fn show_edit(ctx: &Context, dialog: &mut EditDialog) -> Outcome {
                         ui.painter().rect_filled(rect, 3.0, color);
                     }
                 });
+                ui.end_row();
+                ui.label("Type");
+                egui::ComboBox::from_id_salt("server-type")
+                    .selected_text(dialog.server_type.label())
+                    .show_ui(ui, |ui| {
+                        for kind in ServerType::ALL {
+                            ui.selectable_value(&mut dialog.server_type, kind, kind.label());
+                        }
+                    });
                 ui.end_row();
             });
         if let Some(error) = &dialog.error {

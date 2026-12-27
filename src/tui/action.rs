@@ -38,6 +38,7 @@ pub enum Action {
     McReload,
     Kill,
     ShowCrashReport,
+    OpenFolder,
     FocusSearch,
     FocusConsole,
     SearchPrev,

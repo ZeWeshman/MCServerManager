@@ -59,7 +59,13 @@ impl ResourceMonitor {
         for pid in tree.iter().chain(std::iter::once(&root_pid)) {
             if let Some(process) = self.sys.process(Pid::from_u32(*pid)) {
                 cpu += process.cpu_usage();
-                mem += process.memory();
+                // On Linux, sysinfo exposes individual threads in the process
+                // table as well as process leaders. Every thread reports the
+                // same address-space RSS, so summing them multiplies RAM by
+                // the JVM's thread count. Only count each thread group's leader.
+                if is_process_leader(*pid) {
+                    mem += process.memory();
+                }
             }
         }
         Some(Usage::Sample {
@@ -71,6 +77,26 @@ impl ResourceMonitor {
     /// Kept for API parity with the per-server cache the Python version
     /// needed; sysinfo prunes dead processes itself.
     pub fn forget(&mut self, _server: &str) {}
+}
+
+/// Linux `/proc` exposes each thread as a task with its own PID. `sysinfo`
+/// consequently reports the same process RSS for every thread. The Tgid
+/// field identifies the thread-group (process) leader; only that entry owns
+/// the memory figure we want to count.
+#[cfg(target_os = "linux")]
+fn is_process_leader(pid: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:")?.trim().parse::<u32>().ok())
+        == Some(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_process_leader(_pid: u32) -> bool {
+    true
 }
 
 fn descendants_of(sys: &System, root: u32) -> Vec<u32> {
